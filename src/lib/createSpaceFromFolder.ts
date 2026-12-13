@@ -23,30 +23,62 @@ import type { ProjectRuntimeStore } from '@/store/projectRuntimeStore';
 import { isDisposableBlankSpace, useSpaceStore } from '@/store/spaceStore';
 import i18next, { type TFunction } from 'i18next';
 
-export function getFolderSpaceErrorMessage(error: unknown, t: TFunction) {
-  const err = error as {
-    status?: number;
-    response?: { data?: { detail?: unknown } };
-    message?: string;
-  };
-  const detail = err.response?.data?.detail;
-  const code =
-    typeof detail === 'object' && detail !== null
-      ? String((detail as { code?: unknown }).code || '')
-      : '';
-  const text = typeof detail === 'string' ? detail : err.message || '';
+// Folders the local Brain always refuses as a Space root.
+const PROTECTED_FOLDER_REASONS = new Set([
+  'filesystem_root_forbidden',
+  'home_root_forbidden',
+  'system_path_forbidden',
+  'other_user_home_forbidden',
+  'sensitive_path_forbidden',
+]);
 
-  if (code === 'workspace_binding_disabled' || err.status === 412) {
+function folderSpaceErrorDetails(error: unknown) {
+  const err = error as
+    | {
+        status?: number;
+        response?: { data?: { detail?: unknown } };
+        message?: string;
+      }
+    | null
+    | undefined;
+  const detail = err?.response?.data?.detail;
+  const details =
+    typeof detail === 'object' && detail !== null
+      ? (detail as { code?: unknown; reason?: unknown })
+      : {};
+  return {
+    code: details.code,
+    reason: details.reason,
+    status: err?.status,
+    message: typeof detail === 'string' ? detail : err?.message,
+  };
+}
+
+export function getFolderSpaceErrorMessage(error: unknown, t: TFunction) {
+  const { code, reason, status, message } = folderSpaceErrorDetails(error);
+  if (code === 'workspace_binding_disabled' || status === 412) {
     return t('layout.workspace-folder-binding-local-only');
   }
   if (
     code === 'folder_already_bound_to_other_space' ||
-    text.includes('already bound') ||
-    err.status === 409
+    message === 'Folder is already bound to another Space'
   ) {
     return t('layout.workspace-folder-already-bound');
   }
-  if (code === 'invalid_workspace_path' || err.status === 403) {
+  if (
+    code === 'invalid_workspace_path' &&
+    reason === 'app_data_path_forbidden'
+  ) {
+    return t('layout.workspace-folder-app-data');
+  }
+  if (
+    code === 'invalid_workspace_path' &&
+    typeof reason === 'string' &&
+    PROTECTED_FOLDER_REASONS.has(reason)
+  ) {
+    return t('layout.workspace-folder-protected');
+  }
+  if (code === 'invalid_workspace_path' || status === 403) {
     return t('layout.workspace-folder-unavailable');
   }
   return t('layout.workspace-folder-space-create-failed');
@@ -106,53 +138,64 @@ export async function createSpaceFromFolderPicker({
   const previousSpace = previousSpaceId
     ? spaceStore.spaces[previousSpaceId]
     : null;
-  const reusePreviousSpace = isDisposableBlankSpace(
-    previousSpace,
-    spaceStore.projectsBySpaceId
-  );
-  let createdSpaceId: string | null = null;
-  const spaceId = reusePreviousSpace
-    ? previousSpace!.id
-    : await spaceStore.createSpaceOnServer({
-        name: folderName,
-        sourceType: 'folder',
-        rootPath: folderPath,
-        setActive: false,
-        metadata: {
-          bindingSource: 'space_local_brain',
-        },
+  let reusedSpaceId: string | undefined;
+  if (
+    previousSpace &&
+    isDisposableBlankSpace(previousSpace, spaceStore.projectsBySpaceId)
+  ) {
+    try {
+      await bindWorkspaceToSpace({
+        space_id: previousSpace.id,
+        email,
+        user_id: userId,
+        path: folderPath,
       });
-  if (!reusePreviousSpace) createdSpaceId = spaceId;
-
-  try {
-    await bindWorkspaceToSpace({
-      space_id: spaceId,
-      email,
-      user_id: userId,
-      path: folderPath,
-    });
-  } catch (bindError) {
-    if (createdSpaceId) {
-      await spaceStore
-        .deleteSpaceOnServer(createdSpaceId)
-        .catch((rollbackError) => {
-          console.warn(
-            '[createSpaceFromFolderPicker] Failed to roll back folder Space:',
-            rollbackError
-          );
-        });
+      reusedSpaceId = previousSpace.id;
+    } catch (error) {
+      if (folderSpaceErrorDetails(error).code !== 'workspace_already_bound') {
+        throw error;
+      }
+      // A blank Space can already have a Brain-owned scratch folder.
     }
-    throw bindError;
   }
 
-  if (reusePreviousSpace) {
+  let spaceId: string;
+  if (reusedSpaceId) {
+    spaceId = reusedSpaceId;
+  } else {
+    spaceId = await spaceStore.createSpaceOnServer({
+      name: folderName,
+      sourceType: 'folder',
+      rootPath: folderPath,
+      setActive: false,
+      metadata: { bindingSource: 'space_local_brain' },
+    });
+    try {
+      await bindWorkspaceToSpace({
+        space_id: spaceId,
+        email,
+        user_id: userId,
+        path: folderPath,
+      });
+    } catch (bindError) {
+      await spaceStore.deleteSpaceOnServer(spaceId).catch((error) => {
+        console.warn(
+          '[createSpaceFromFolderPicker] Failed to roll back folder Space:',
+          error
+        );
+      });
+      throw bindError;
+    }
+  }
+
+  if (reusedSpaceId && previousSpace) {
     try {
       await spaceStore.updateSpaceOnServer(spaceId, {
         name: folderName,
         sourceType: 'folder',
         rootPath: folderPath,
         metadata: {
-          ...previousSpace!.metadata,
+          ...previousSpace.metadata,
           createdFrom,
           autoCreatedPlaceholder: false,
           bindingSource: 'space_local_brain',
@@ -194,15 +237,13 @@ export async function createSpaceFromFolderPicker({
         );
       }
     );
-    if (createdSpaceId) {
-      await spaceStore
-        .deleteSpaceOnServer(createdSpaceId)
-        .catch((rollbackError) => {
-          console.warn(
-            '[createSpaceFromFolderPicker] Failed to roll back folder Space after project-create failure:',
-            rollbackError
-          );
-        });
+    if (!reusedSpaceId) {
+      await spaceStore.deleteSpaceOnServer(spaceId).catch((rollbackError) => {
+        console.warn(
+          '[createSpaceFromFolderPicker] Failed to roll back folder Space after project-create failure:',
+          rollbackError
+        );
+      });
     } else if (previousSpace) {
       await spaceStore
         .updateSpaceOnServer(spaceId, {

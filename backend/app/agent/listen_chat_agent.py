@@ -58,6 +58,7 @@ from app.run_runtime.owned_tasks import (
     get_task_lock_if_exists,
     run_owned_thread,
 )
+from app.run_runtime.runtime import process_shutting_down
 from app.run_runtime.step_coordinator import step_scope
 from app.run_runtime.timeout_config import (
     normalize_optional_timeout_seconds,
@@ -82,8 +83,15 @@ from app.service.task import (
     ActionRequestUsageData,
     set_process_task,
 )
-from app.tool_validation import prewrite_validation_result
+from app.tool_validation import (
+    check_tool_arguments,
+    prewrite_validation_result,
+)
 from app.utils.event_loop_utils import _schedule_async_task
+from app.utils.listen.toolkit_listen import (
+    event_text_for_arguments,
+    event_text_for_result,
+)
 
 # Logger for agent tracking
 logger = logging.getLogger("agent")
@@ -1063,7 +1071,10 @@ class ListenChatAgent(ChatAgent):
             return asyncio.run(self._aexecute_tool(tool_call_request))
 
         # Handle all sync tools ourselves to maintain ContextVar context
-        args = tool_call_request.args
+        argument_check = check_tool_arguments(
+            tool, func_name, tool_call_request.args
+        )
+        args = argument_check.arguments
         tool_call_id = tool_call_request.tool_call_id
 
         # Check if tool is wrapped by @listen_toolkit decorator
@@ -1102,6 +1113,10 @@ class ListenChatAgent(ChatAgent):
                 agent_name=self.agent_name,
                 task_id=self.process_task_id,
             )
+            if argument_check.rejection is not None:
+                # Arguments that cannot bind are rejected before approval
+                # or dispatch, so the model gets a named, retryable failure.
+                raise argument_check.rejection
             asyncio.run(
                 authorize_tool_checkpoint(
                     checkpoint,
@@ -1125,9 +1140,7 @@ class ListenChatAgent(ChatAgent):
                                 "process_task_id": self.process_task_id,
                                 "toolkit_name": toolkit_name,
                                 "method_name": func_name,
-                                "message": json.dumps(
-                                    args, ensure_ascii=False
-                                ),
+                                "message": event_text_for_arguments(args),
                                 **_legacy_tool_call_identity(checkpoint),
                             },
                         )
@@ -1161,19 +1174,6 @@ class ListenChatAgent(ChatAgent):
             else:
                 result = raw_result
                 mask_flag = False
-            # Prepare result message with truncation
-            if isinstance(result, str):
-                result_msg = result
-            else:
-                result_str = repr(result)
-                MAX_RESULT_LENGTH = 500
-                if len(result_str) > MAX_RESULT_LENGTH:
-                    result_msg = result_str[:MAX_RESULT_LENGTH] + (
-                        f"... (truncated, total length: "
-                        f"{len(result_str)} chars)"
-                    )
-                else:
-                    result_msg = result_str
 
             # Only send deactivate event if tool is
             # NOT wrapped by @listen_toolkit
@@ -1186,7 +1186,7 @@ class ListenChatAgent(ChatAgent):
                                 "process_task_id": self.process_task_id,
                                 "toolkit_name": toolkit_name,
                                 "method_name": func_name,
-                                "message": result_msg,
+                                "message": event_text_for_result(result),
                                 **_legacy_tool_call_identity(checkpoint),
                             },
                         )
@@ -1283,7 +1283,10 @@ class ListenChatAgent(ChatAgent):
         tool: FunctionTool = self._internal_tools[func_name]
 
         # Always handle tool execution ourselves to maintain ContextVar context
-        args = tool_call_request.args
+        argument_check = check_tool_arguments(
+            tool, func_name, tool_call_request.args
+        )
+        args = argument_check.arguments
         tool_call_id = tool_call_request.tool_call_id
         task_lock = get_task_lock(self.api_task_id)
 
@@ -1374,6 +1377,10 @@ class ListenChatAgent(ChatAgent):
         execution_error: Exception | None = None
         dispatched = False
         try:
+            if argument_check.rejection is not None:
+                # Arguments that cannot bind are rejected before approval
+                # or dispatch, so the model gets a named, retryable failure.
+                raise argument_check.rejection
             await authorize_tool_checkpoint(
                 checkpoint,
                 arguments=args,
@@ -1393,7 +1400,7 @@ class ListenChatAgent(ChatAgent):
                             "process_task_id": self.process_task_id,
                             "toolkit_name": toolkit_name,
                             "method_name": func_name,
-                            "message": json.dumps(args, ensure_ascii=False),
+                            "message": event_text_for_arguments(args),
                             **_legacy_tool_call_identity(checkpoint),
                         },
                     )
@@ -1444,12 +1451,17 @@ class ListenChatAgent(ChatAgent):
                         result = await result
 
         except asyncio.CancelledError as error:
-            await run_owned_thread(
-                finish_tool_checkpoint,
-                checkpoint,
-                error=TimeoutError("tool execution cancelled or timed out"),
-                outcome_known=not dispatched,
-            )
+            # A quit is not this tool's outcome. Restart recovery closes an
+            # undispatched call and its approval as interrupted, not failed.
+            if dispatched or not process_shutting_down():
+                await run_owned_thread(
+                    finish_tool_checkpoint,
+                    checkpoint,
+                    error=TimeoutError(
+                        "tool execution cancelled or timed out"
+                    ),
+                    outcome_known=not dispatched,
+                )
             raise error
         except ToolPermissionRejectedError as error:
             execution_error = error
@@ -1502,20 +1514,6 @@ class ListenChatAgent(ChatAgent):
                     outcome_known=True,
                 )
 
-        # Prepare result message with truncation
-        if isinstance(result, str):
-            result_msg = result
-        else:
-            result_str = repr(result)
-            MAX_RESULT_LENGTH = 500
-            if len(result_str) > MAX_RESULT_LENGTH:
-                result_msg = (
-                    result_str[:MAX_RESULT_LENGTH]
-                    + f"... (truncated, total length: {len(result_str)} chars)"
-                )
-            else:
-                result_msg = result_str
-
         # Only send deactivate event if tool is NOT wrapped by @listen_toolkit
         if not has_listen_decorator:
             await task_lock.put_queue(
@@ -1525,7 +1523,7 @@ class ListenChatAgent(ChatAgent):
                         "process_task_id": self.process_task_id,
                         "toolkit_name": toolkit_name,
                         "method_name": func_name,
-                        "message": result_msg,
+                        "message": event_text_for_result(result),
                         **_legacy_tool_call_identity(checkpoint),
                     },
                 )

@@ -22,6 +22,7 @@ from camel.types import ModelType, RoleType
 from pydantic import BaseModel, Field, field_validator
 
 from app.model.enums import DEFAULT_SUMMARY_PROMPT, Status  # noqa: F401
+from app.model.local_model_configuration import ModelCredentialReference
 from app.model.model_platform import (
     NormalizedModelPlatform,
     NormalizedOptionalModelPlatform,
@@ -96,9 +97,18 @@ class Chat(BaseModel):
     # the desktop-local resolver instead. None => legacy api_key path (default,
     # no behavior change). See docs/models/codex-subscription-auth-review.md.
     auth_source: Literal["codex_subscription"] | None = None
+    # Names a model configuration saved on the user's device. When set, the
+    # request carries no key: the saved key, address and provider settings are
+    # read from the desktop app for this run and kept in memory only.
+    model_credential: ModelCredentialReference | None = None
+    # Names the signed-in account on the user's device. Connector settings
+    # saved there are read from the desktop app for this run.
+    device_account: str | None = None
     language: str = "en"
+    timezone: str | None = None
     browser_port: int = 9222
     cdp_browsers: list[dict] = Field(default_factory=list)
+    browser_unavailable_on_resume: bool = False
     max_retries: int = 3
     allow_local_system: bool = False
     installed_mcp: McpServers = {"mcpServers": {}}
@@ -136,6 +146,10 @@ class Chat(BaseModel):
     # id makes a lost HTTP/SSE response safe to retry without creating another
     # Attempt.
     resume_request_id: str | None = Field(default=None, min_length=1)
+    # Trigger tasks (schedules, webhooks, Slack) send text the user did not
+    # write. ``scheduled`` keeps Memory from treating it as the user's words.
+    # It can only lower trust: Brain's persisted request for the Run decides.
+    source: Literal["local", "scheduled"] = "local"
 
     @field_validator("thinking_effort", mode="before")
     @classmethod
@@ -309,6 +323,8 @@ class AgentModelConfig(BaseModel):
     api_url: str | None = None
     model_config_dict: dict[str, Any] | None = None
     extra_params: dict | None = None
+    # Same reference as `Chat.model_credential`, for this agent only.
+    model_credential: ModelCredentialReference | None = None
 
     def has_custom_config(self) -> bool:
         """Check if any custom model configuration is set."""
@@ -330,6 +346,7 @@ class NewAgent(BaseModel):
     tools: list[str]
     mcp_tools: McpServers | None
     env_path: str | None = None
+    device_account: str | None = None
     custom_model_config: AgentModelConfig | None = None
 
 

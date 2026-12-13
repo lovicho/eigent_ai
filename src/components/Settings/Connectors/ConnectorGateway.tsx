@@ -12,7 +12,6 @@
 // limitations under the License.
 // ========= Copyright 2025-2026 @ Eigent.ai All Rights Reserved. =========
 
-import { mcpInstall, mcpRemove, mcpUpdate } from '@/api/brain';
 import {
   disconnectProvider,
   fetchConnectedProviders,
@@ -22,13 +21,7 @@ import {
   prefetchConnectorProviders,
   type ConnectorProvider,
 } from '@/api/connectors';
-import {
-  fetchPost,
-  proxyFetchDelete,
-  proxyFetchGet,
-  proxyFetchPost,
-  proxyFetchPut,
-} from '@/api/http';
+import { fetchPost, proxyFetchGet } from '@/api/http';
 import SearchInput from '@/components/Dashboard/SearchInput';
 import CollectionToolbar, {
   COLLECTION_RAIL_CLASS,
@@ -47,6 +40,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { DsIcon } from '@/components/ui/ds-icon';
 import {
   Select,
   SelectContent,
@@ -71,6 +65,15 @@ import {
 import { capitalizeFirstLetter, getProxyBaseURL } from '@/lib';
 import { shouldExposeBuiltInConnector } from '@/lib/builtInConnectorPolicy';
 import { integrationLeadingIconUrl } from '@/lib/connectorIcons';
+import {
+  listToolServers,
+  noteConnectorConnected,
+  removeToolServer,
+  saveToolServer,
+  setToolServerEnabled,
+  TOOL_SERVER_LOCAL,
+  TOOL_SERVER_REMOTE,
+} from '@/lib/deviceSettings';
 import {
   GOOGLE_API_KEY,
   isSearchConfigured,
@@ -105,7 +108,7 @@ import {
   useState,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import SettingsContentShell from '../SettingsContentShell';
 import SettingsSectionPage from '../SettingsSectionPage';
@@ -129,7 +132,7 @@ import type {
   MCPConfigForm,
   MCPUserItem,
 } from './components/types';
-import { arrayToArgsJson, parseArgsToArray } from './components/utils';
+import { parseArgsToArray } from './components/utils';
 
 const IS_LOCAL_MODE = import.meta.env.VITE_USE_LOCAL_PROXY === 'true';
 const OVERVIEW_ID = '__overview__';
@@ -193,20 +196,9 @@ type ConnectorListItem =
       item: MCPUserItem;
     };
 
+/** Note on this device that a connector is set up. No tool reads it. */
 async function upsertConfigValue(group: string, name: string, value: string) {
-  const response = await proxyFetchGet('/api/v1/configs');
-  const configs = Array.isArray(response) ? response : [];
-  const existing = configs.find((config: any) => config.config_name === name);
-  const payload = {
-    config_group: group,
-    config_name: name,
-    config_value: value,
-  };
-  if (existing) {
-    await proxyFetchPut(`/api/v1/configs/${existing.id}`, payload);
-  } else {
-    await proxyFetchPost('/api/v1/configs', payload);
-  }
+  await noteConnectorConnected(group, name, value);
 }
 
 function createBuiltInInstallAction(
@@ -404,7 +396,6 @@ async function resolveOpenProviderByName(
 
 export default function ConnectorGateway() {
   const { t, i18n } = useTranslation();
-  const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const publishItems = usePublishConnectorsNavigation();
@@ -492,7 +483,6 @@ export default function ConnectorGateway() {
       replace?: boolean;
     }) => {
       const next = new URLSearchParams(searchParams);
-      next.set('section', 'settings');
       next.set('tab', 'connectors');
       if (connectorId) next.set('connectorId', connectorId);
       else next.delete('connectorId');
@@ -682,14 +672,7 @@ export default function ConnectorGateway() {
   const loadCustomMcps = useCallback(async () => {
     setLoadingCustom(true);
     try {
-      const response = await proxyFetchGet('/api/v1/mcp/users');
-      setCustomMcps(
-        Array.isArray(response)
-          ? response
-          : Array.isArray(response?.items)
-            ? response.items
-            : []
-      );
+      setCustomMcps(await listToolServers());
     } catch (error: any) {
       setPageError(
         error?.message ||
@@ -996,9 +979,6 @@ export default function ConnectorGateway() {
     setBrowseTarget(null);
     updateConnectorLocation({ view: 'add', tab: 'browse', targetId: null });
   }, [updateConnectorLocation]);
-  const navigateHome = useCallback(() => {
-    navigate('/home?section=spaces');
-  }, [navigate]);
 
   const openRecommendedConnector = (provider: ConnectorProvider) => {
     const existing = connectorItems.find(
@@ -1056,38 +1036,7 @@ export default function ConnectorGateway() {
   const handleCustomSwitch = async (item: MCPUserItem, checked: boolean) => {
     setActionLoading(true);
     try {
-      const key = item.mcp_key || item.mcp_name;
-      if (checked) {
-        if (Number(item.type) === 2) {
-          await mcpInstall(key, { url: item.server_url || '' });
-        } else {
-          await mcpInstall(key, {
-            description: item.mcp_desc || '',
-            command: item.command || '',
-            args: item.args ? parseArgsToArray(item.args) : [],
-            ...(item.env && Object.keys(item.env).length
-              ? { env: item.env }
-              : {}),
-          });
-        }
-      } else {
-        await mcpRemove(key);
-      }
-      try {
-        await proxyFetchPut(`/api/v1/mcp/users/${item.id}`, {
-          status: checked ? 1 : 2,
-        });
-      } catch {
-        // The runtime install/remove already succeeded; only the saved status
-        // is stale now, so surface that specifically.
-        toast.error(
-          t(
-            checked
-              ? 'connectors.status-save-failed-enabled'
-              : 'connectors.status-save-failed-disabled'
-          )
-        );
-      }
+      await setToolServerEnabled(item, checked);
       await loadCustomMcps();
     } catch (error: any) {
       toast.error(error?.message || t('connectors.update-failed'));
@@ -1103,38 +1052,21 @@ export default function ConnectorGateway() {
     setConfigError(null);
     try {
       const isRemote = Number(showConfig.type) === 2;
-      const payload = isRemote
-        ? {
-            mcp_name: configForm.mcp_name,
-            mcp_desc: configForm.mcp_desc,
-            server_url: configForm.server_url,
-          }
-        : {
-            mcp_name: configForm.mcp_name,
-            mcp_desc: configForm.mcp_desc,
-            command: configForm.command,
-            args: arrayToArgsJson(configForm.argsArr),
-            env: configForm.env,
-          };
-      await proxyFetchPut(`/api/v1/mcp/users/${showConfig.id}`, payload);
-      if (isRemote) {
-        await mcpUpdate(showConfig.mcp_key || showConfig.mcp_name, {
-          url: configForm.server_url,
-        });
-      } else {
-        const brainPayload: Record<string, unknown> = {
-          description: configForm.mcp_desc,
-          command: configForm.command,
-          args: arrayToArgsJson(configForm.argsArr),
-        };
-        if (Object.keys(configForm.env).length) {
-          brainPayload.env = configForm.env;
-        }
-        await mcpUpdate(
-          showConfig.mcp_key || showConfig.mcp_name,
-          brainPayload
-        );
-      }
+      // An environment value left as it was shown keeps the saved value.
+      await saveToolServer({
+        id: showConfig.id,
+        mcp_name: showConfig.mcp_name,
+        mcp_desc: configForm.mcp_desc,
+        type: isRemote ? TOOL_SERVER_REMOTE : TOOL_SERVER_LOCAL,
+        status: Number(showConfig.status),
+        ...(isRemote
+          ? { server_url: configForm.server_url }
+          : {
+              command: configForm.command,
+              args: configForm.argsArr.filter((arg) => arg.trim() !== ''),
+              env: configForm.env,
+            }),
+      });
       setShowConfig(null);
       await loadCustomMcps();
       toast.success(t('connectors.updated'));
@@ -1150,9 +1082,7 @@ export default function ConnectorGateway() {
     setDeleteLoading(true);
     try {
       checkAgentTool(deleteTarget.mcp_name);
-      await proxyFetchDelete(`/api/v1/mcp/users/${deleteTarget.id}`);
-      const key = deleteTarget.mcp_key || deleteTarget.mcp_name;
-      if (key) await mcpRemove(key);
+      await removeToolServer(deleteTarget);
       setDeleteTarget(null);
       await loadCustomMcps();
       toast.success(t('connectors.deleted'));
@@ -1252,13 +1182,13 @@ export default function ConnectorGateway() {
       return iconUrl ? (
         <img src={iconUrl} alt="" className="h-5 w-5 shrink-0 object-contain" />
       ) : (
-        <Server className="h-5 w-5 shrink-0 text-ds-ink-muted-default" />
+        <DsIcon icon={Server} className="shrink-0 text-ds-ink-muted-default" />
       );
     }
     return item.subtype === 'remote' ? (
-      <Server className="h-5 w-5 shrink-0 text-ds-ink-muted-default" />
+      <DsIcon icon={Server} className="shrink-0 text-ds-ink-muted-default" />
     ) : (
-      <Wrench className="h-5 w-5 shrink-0 text-ds-ink-muted-default" />
+      <DsIcon icon={Wrench} className="shrink-0 text-ds-ink-muted-default" />
     );
   };
 
@@ -1296,7 +1226,7 @@ export default function ConnectorGateway() {
             )
           }
         >
-          <ExternalLink className="h-4 w-4" />
+          <DsIcon icon={ExternalLink} />
           {t('connectors.open')}
         </Button>
       )}
@@ -1311,13 +1241,13 @@ export default function ConnectorGateway() {
               disabled={actionLoading}
               aria-label={t('connectors.more-actions')}
             >
-              <Ellipsis className="h-4 w-4" />
+              <DsIcon icon={Ellipsis} />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             {item.source === 'custom' ? (
               <DropdownMenuItem onClick={() => setShowConfig(item.item)}>
-                <Pencil className="h-4 w-4" />
+                <DsIcon icon={Pencil} />
                 {t('connectors.edit')}
               </DropdownMenuItem>
             ) : null}
@@ -1336,7 +1266,7 @@ export default function ConnectorGateway() {
                 setDeleteTarget(item.item);
               }}
             >
-              <Trash2 className="h-4 w-4" />
+              <DsIcon icon={Trash2} />
               {item.source === 'custom'
                 ? t('connectors.delete')
                 : t('connectors.disconnect')}
@@ -1429,10 +1359,9 @@ export default function ConnectorGateway() {
                   {actionsExpanded
                     ? t('connectors.show-less')
                     : t('connectors.show-more')}
-                  <ChevronDown
-                    className={`h-4 w-4 transition-transform ${
-                      actionsExpanded ? 'rotate-180' : ''
-                    }`}
+                  <DsIcon
+                    icon={ChevronDown}
+                    className={`transition-transform ${actionsExpanded ? 'rotate-180' : ''}`}
                   />
                 </button>
               ) : null}
@@ -1448,7 +1377,7 @@ export default function ConnectorGateway() {
             className="inline-flex items-center gap-1 text-ds-text-base text-ds-ink-muted-default underline-offset-2 hover:underline"
           >
             {t('connectors.provider-website')}
-            <ExternalLink className="h-3.5 w-3.5" />
+            <DsIcon icon={ExternalLink} recipe="main-compact" />
           </a>
         ) : null}
       </>
@@ -1548,10 +1477,7 @@ export default function ConnectorGateway() {
             headingRef={setDetailHeading}
             ariaLabel={t('layout.breadcrumb', { defaultValue: 'Breadcrumb' })}
             segments={[
-              {
-                label: t('layout.home', { defaultValue: 'Home' }),
-                onClick: navigateHome,
-              },
+              { label: t('layout.settings', { defaultValue: 'Settings' }) },
               {
                 label: t('layout.connectors'),
                 onClick: closeConnectorSubpage,
@@ -1620,7 +1546,7 @@ export default function ConnectorGateway() {
               <span className="max-w-32 truncate">
                 {providerLabel(liveProvider)}
               </span>
-              <Plus aria-hidden />
+              <DsIcon icon={Plus} aria-hidden />
             </Button>
           );
         })}
@@ -1754,7 +1680,7 @@ export default function ConnectorGateway() {
                               name: item.name,
                             })}
                           >
-                            <Ellipsis />
+                            <DsIcon icon={Ellipsis} />
                           </Button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end">
@@ -1763,14 +1689,14 @@ export default function ConnectorGateway() {
                               updateConnectorLocation({ connectorId: item.id })
                             }
                           >
-                            <ExternalLink />
+                            <DsIcon icon={ExternalLink} />
                             {t('connectors.open')}
                           </DropdownMenuItem>
                           {item.source === 'custom' ? (
                             <DropdownMenuItem
                               onClick={() => setShowConfig(item.item)}
                             >
-                              <Pencil />
+                              <DsIcon icon={Pencil} />
                               {t('connectors.edit')}
                             </DropdownMenuItem>
                           ) : null}
@@ -1787,7 +1713,7 @@ export default function ConnectorGateway() {
                               }
                             }}
                           >
-                            <Trash2 />
+                            <DsIcon icon={Trash2} />
                             {item.source === 'custom'
                               ? t('connectors.delete')
                               : t('connectors.disconnect')}
@@ -1854,10 +1780,7 @@ export default function ConnectorGateway() {
                   defaultValue: 'Breadcrumb',
                 })}
                 segments={[
-                  {
-                    label: t('layout.home', { defaultValue: 'Home' }),
-                    onClick: navigateHome,
-                  },
+                  { label: t('layout.settings', { defaultValue: 'Settings' }) },
                   {
                     label: t('layout.connectors'),
                     onClick: closeConnectorSubpage,
@@ -1919,10 +1842,7 @@ export default function ConnectorGateway() {
             <ContentBreadcrumb
               ariaLabel={t('layout.breadcrumb', { defaultValue: 'Breadcrumb' })}
               segments={[
-                {
-                  label: t('layout.home', { defaultValue: 'Home' }),
-                  onClick: navigateHome,
-                },
+                { label: t('layout.settings', { defaultValue: 'Settings' }) },
                 {
                   label: t('layout.connectors'),
                   onClick: closeConnectorSubpage,
@@ -2130,7 +2050,7 @@ export default function ConnectorGateway() {
           onClick={() => void refreshAll()}
           aria-label={t('connectors.refresh')}
         >
-          <RefreshCw aria-hidden />
+          <DsIcon icon={RefreshCw} aria-hidden />
         </Button>
         <Button
           type="button"
@@ -2153,7 +2073,7 @@ export default function ConnectorGateway() {
                 disabled={pageLoading}
                 onClick={() => void refreshAll()}
               >
-                <RefreshCw aria-hidden />
+                <DsIcon icon={RefreshCw} aria-hidden />
                 {t('connectors.retry')}
               </Button>
             </div>
@@ -2191,7 +2111,7 @@ export default function ConnectorGateway() {
                   }}
                   aria-label={t('connectors.dismiss-recommendations')}
                 >
-                  <X aria-hidden />
+                  <DsIcon icon={X} aria-hidden />
                 </Button>
               </div>
               {renderRecommendedConnectors()}

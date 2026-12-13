@@ -30,6 +30,24 @@ import {
   BRAIN_STREAM_RELAY_TARGET_CHANNEL,
   type BrainStreamRelayRequest,
 } from '../../src/shared/brainStreamRelay';
+import type {
+  ConnectorSettingRemoveRequest,
+  ConnectorSettingSaveRequest,
+  DeviceSettingsScope,
+  DeviceSettingsTakeOverRequest,
+  SubAgentProviderLookup,
+  SubAgentProviderSaveRequest,
+  ToolServerLookup,
+  ToolServerSaveRequest,
+  ToolServerStatusRequest,
+} from '../../src/shared/deviceSettings';
+import type {
+  ModelConfigurationDefaultRequest,
+  ModelConfigurationImportRequest,
+  ModelConfigurationLookup,
+  ModelConfigurationSaveRequest,
+  ModelConfigurationServerLinkRequest,
+} from '../../src/shared/modelConfiguration';
 import {
   NATIVE_MENU_LOCALE_CHANNEL,
   type NativeMenuLocale,
@@ -39,6 +57,12 @@ import {
   SUBFRAME_LOAD_FAILED_CHANNEL,
   type SubframeLoadFailure,
 } from '../../src/shared/subframeLoadFailure';
+import {
+  WINDOW_APP_MENU_CHANNEL,
+  WINDOW_CHROME_THEME_CHANNEL,
+  type WindowAppMenuAnchor,
+  type WindowChromeTheme,
+} from '../../src/shared/windowChrome';
 import {
   isWindowCloseRequest,
   WINDOW_CLOSE_REQUEST_CHANNEL,
@@ -118,6 +142,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     }),
   minimizeWindow: () => ipcRenderer.send('window-minimize'),
   toggleMaximizeWindow: () => ipcRenderer.send('window-toggle-maximize'),
+  setWindowChromeTheme: (theme: WindowChromeTheme) =>
+    ipcRenderer.send(WINDOW_CHROME_THEME_CHANNEL, theme),
+  openWindowAppMenu: (anchor: WindowAppMenuAnchor) =>
+    ipcRenderer.send(WINDOW_APP_MENU_CHANNEL, anchor),
   isFullScreen: () => ipcRenderer.invoke('is-fullscreen'),
   selectFile: (options?: any) => ipcRenderer.invoke('select-file', options),
   selectAgentPluginSource: () =>
@@ -231,6 +259,44 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('workspace-secret:status', request),
   workspaceSecretDelete: (request: WorkspaceSecretLookup) =>
     ipcRenderer.invoke('workspace-secret:delete', request),
+  // Own model configurations stay on this device; no call returns a key.
+  modelConfigurationList: (request: { account_scope: string }) =>
+    ipcRenderer.invoke('model-configuration:list', request),
+  modelConfigurationSave: (request: ModelConfigurationSaveRequest) =>
+    ipcRenderer.invoke('model-configuration:save', request),
+  modelConfigurationSetDefault: (request: ModelConfigurationDefaultRequest) =>
+    ipcRenderer.invoke('model-configuration:set-default', request),
+  modelConfigurationImport: (request: ModelConfigurationImportRequest) =>
+    ipcRenderer.invoke('model-configuration:import', request),
+  modelConfigurationSetServerId: (
+    request: ModelConfigurationServerLinkRequest
+  ) => ipcRenderer.invoke('model-configuration:set-server-id', request),
+  modelConfigurationDelete: (request: ModelConfigurationLookup) =>
+    ipcRenderer.invoke('model-configuration:delete', request),
+  // Connector settings, tool servers and sub-agent providers stay on this
+  // device; no call returns a saved value.
+  deviceSettingsTakeOver: (request: DeviceSettingsTakeOverRequest) =>
+    ipcRenderer.invoke('device-settings:take-over', request),
+  connectorSettingList: (request: DeviceSettingsScope) =>
+    ipcRenderer.invoke('device-settings:connector-list', request),
+  connectorSettingSave: (request: ConnectorSettingSaveRequest) =>
+    ipcRenderer.invoke('device-settings:connector-save', request),
+  connectorSettingRemove: (request: ConnectorSettingRemoveRequest) =>
+    ipcRenderer.invoke('device-settings:connector-remove', request),
+  toolServerList: (request: DeviceSettingsScope) =>
+    ipcRenderer.invoke('device-settings:tool-server-list', request),
+  toolServerSave: (request: ToolServerSaveRequest) =>
+    ipcRenderer.invoke('device-settings:tool-server-save', request),
+  toolServerSetStatus: (request: ToolServerStatusRequest) =>
+    ipcRenderer.invoke('device-settings:tool-server-status', request),
+  toolServerRemove: (request: ToolServerLookup) =>
+    ipcRenderer.invoke('device-settings:tool-server-remove', request),
+  subAgentProviderList: (request: DeviceSettingsScope) =>
+    ipcRenderer.invoke('device-settings:sub-agent-list', request),
+  subAgentProviderSave: (request: SubAgentProviderSaveRequest) =>
+    ipcRenderer.invoke('device-settings:sub-agent-save', request),
+  subAgentProviderRemove: (request: SubAgentProviderLookup) =>
+    ipcRenderer.invoke('device-settings:sub-agent-remove', request),
   // command execution
   executeCommand: (command: string, email: string) =>
     ipcRenderer.invoke('execute-command', command, email),

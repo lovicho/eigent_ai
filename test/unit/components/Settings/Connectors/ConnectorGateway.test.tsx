@@ -29,6 +29,7 @@ const connectorMocks = vi.hoisted(() => ({
   fetchConnectorProviders: vi.fn(),
   prefetchConnectorProviders: vi.fn(),
   proxyFetchGet: vi.fn(),
+  listToolServers: vi.fn(),
   refreshBuiltIns: vi.fn(),
   saveBuiltInValue: vi.fn(),
   uninstallBuiltIn: vi.fn(),
@@ -50,6 +51,19 @@ vi.mock('@/api/http', async (importOriginal) => ({
   proxyFetchPost: vi.fn(),
   proxyFetchPut: vi.fn(),
   proxyFetchDelete: vi.fn(),
+}));
+
+// The user's tool servers are read from this device, not from the server.
+vi.mock('@/lib/deviceSettings', () => ({
+  SAVED_VALUE_MARKER: '[saved on this device]',
+  TOOL_SERVER_LOCAL: 1,
+  TOOL_SERVER_REMOTE: 2,
+  listToolServers: connectorMocks.listToolServers,
+  listConnectorSettings: vi.fn().mockResolvedValue([]),
+  noteConnectorConnected: vi.fn(),
+  removeToolServer: vi.fn(),
+  saveToolServer: vi.fn(),
+  setToolServerEnabled: vi.fn(),
 }));
 
 vi.mock('@/hooks/useIntegrationManagement', async (importOriginal) => ({
@@ -93,7 +107,7 @@ const recommendedProvider = {
   actions: [{ id: 'messages-send', name: 'Send message' }],
 };
 
-function renderGateway(initialEntry = '/home?section=settings&tab=connectors') {
+function renderGateway(initialEntry = '/settings?tab=connectors') {
   return render(
     <MemoryRouter initialEntries={[initialEntry]}>
       <SettingsHeaderProvider activeSection="connectors">
@@ -109,7 +123,7 @@ function renderGatewayWithSidebar() {
   return render(
     <MemoryRouter
       initialEntries={[
-        '/home?section=settings&tab=connectors&connectorId=open%3Agoogle_drive',
+        '/settings?tab=connectors&connectorId=open%3Agoogle_drive',
       ]}
     >
       <SettingsHeaderProvider activeSection="connectors">
@@ -169,23 +183,24 @@ describe('ConnectorGateway presentation', () => {
     connectorMocks.refreshBuiltIns.mockResolvedValue(undefined);
     connectorMocks.proxyFetchGet.mockImplementation(async (path: string) => {
       if (path === '/api/v1/config/info') return {};
-      if (path === '/api/v1/configs') return [];
-      if (path === '/api/v1/mcp/users') {
-        return [
-          {
-            id: 41,
-            mcp_id: 41,
-            mcp_name: 'local toolbox',
-            mcp_key: 'local-toolbox',
-            mcp_desc: 'Local tools',
-            status: 1,
-            type: 1,
-            command: 'npx',
-          },
-        ];
-      }
       return {};
     });
+    connectorMocks.listToolServers.mockResolvedValue([
+      {
+        id: 41,
+        mcp_id: null,
+        mcp_name: 'local toolbox',
+        mcp_key: 'local-toolbox',
+        mcp_desc: 'Local tools',
+        status: 1,
+        type: 1,
+        command: 'npx',
+        args: '',
+        env: {},
+        server_url: '',
+        updated_at: '',
+      },
+    ]);
   });
 
   it('uses one toolbar, one installed table, and a remembered recommendation banner', async () => {
@@ -369,7 +384,7 @@ describe('ConnectorGateway presentation', () => {
       }
     );
     renderGateway(
-      '/home?section=settings&tab=connectors&connectorView=add&connectorAdd=browse&connectorTarget=open%3Amissing'
+      '/settings?tab=connectors&connectorView=add&connectorAdd=browse&connectorTarget=open%3Amissing'
     );
 
     expect(
@@ -382,9 +397,7 @@ describe('ConnectorGateway presentation', () => {
 
   it('renders the installed connector breadcrumb from a URL selection', async () => {
     const user = userEvent.setup();
-    renderGateway(
-      '/home?section=settings&tab=connectors&connectorId=open%3Agoogle_drive'
-    );
+    renderGateway('/settings?tab=connectors&connectorId=open%3Agoogle_drive');
 
     const detail = await waitFor(() => {
       const page = document.querySelector('[data-connector-detail]');
@@ -395,9 +408,11 @@ describe('ConnectorGateway presentation', () => {
     const breadcrumb = within(detail).getByRole('navigation', {
       name: 'Breadcrumb',
     });
+    // Settings has no landing page, so its breadcrumb root is plain text.
+    expect(within(breadcrumb).getByText('Settings')).toBeVisible();
     expect(
-      within(breadcrumb).getByRole('button', { name: 'Home' })
-    ).toBeVisible();
+      within(breadcrumb).queryByRole('button', { name: 'Settings' })
+    ).not.toBeInTheDocument();
     expect(
       within(breadcrumb).getByRole('button', { name: 'Connectors' })
     ).toBeVisible();

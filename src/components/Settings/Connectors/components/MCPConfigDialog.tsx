@@ -18,8 +18,10 @@ import {
   DialogFooter,
   DialogHeader,
 } from '@/components/ui/dialog';
+import { DsIcon } from '@/components/ui/ds-icon';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
+import { SAVED_VALUE_MARKER } from '@/lib/deviceSettings';
 import { Eye, EyeOff } from 'lucide-react';
 import React, { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -129,7 +131,12 @@ export default function MCPConfigDialog({
                 <div className="mb-2" key={k + idx}>
                   <Input
                     title={k}
-                    type={showEnvValues[k] ? 'text' : 'password'}
+                    type={
+                      // A saved value is not shown: nothing to reveal.
+                      showEnvValues[k] && v !== SAVED_VALUE_MARKER
+                        ? 'text'
+                        : 'password'
+                    }
                     value={String(v)}
                     onChange={(e) => {
                       const newEnv = { ...form.env };
@@ -139,9 +146,9 @@ export default function MCPConfigDialog({
                     disabled={loading}
                     backIcon={
                       showEnvValues[k] ? (
-                        <Eye className="h-5 w-5" />
+                        <DsIcon icon={Eye} />
                       ) : (
-                        <EyeOff className="h-5 w-5" />
+                        <DsIcon icon={EyeOff} />
                       )
                     }
                     onBackIconClick={() =>

@@ -22,8 +22,13 @@ import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import { PromiseReturnType } from './install-deps';
+import {
+  backendExitMessage,
+  lastPythonException,
+} from './utils/backendStartupError';
 import { maskProxyUrl, readGlobalEnvKey } from './utils/envUtil';
 import {
+  ensureBackendVenvAtUserPath,
   ensureTerminalVenvAtUserPath,
   findNodejsWheelBinPath,
   findNodejsWheelNpmPath,
@@ -203,6 +208,9 @@ export async function startBackend(
   const backendPath = getBackendPath();
   const userData = app.getPath('userData');
   const currentVersion = app.getVersion();
+  // On the first launch of a version this copies the bundled runtime to
+  // ~/.eigent/venvs. It takes a while, so wait for it without blocking.
+  await ensureBackendVenvAtUserPath(currentVersion);
   const venvPath = getVenvPath(currentVersion);
   console.log('userData', userData);
   console.log('Using venv path:', venvPath);
@@ -322,7 +330,7 @@ export async function startBackend(
   );
 
   // Ensure prebuilt terminal venv is copied to ~/.eigent/venvs for terminal toolkit
-  ensureTerminalVenvAtUserPath(currentVersion);
+  await ensureTerminalVenvAtUserPath(currentVersion);
 
   // Add nodejs-wheel paths for browser toolkit (needs npm, npx, and node)
   const npmWrapperDir = findNodejsWheelNpmPath(venvPath);
@@ -349,6 +357,7 @@ export async function startBackend(
     ...proxyEnv,
     SERVER_URL: serverUrl,
     EIGENT_RUNTIME: 'electron',
+    EIGENT_APP_VERSION: currentVersion,
     PYTHONIOENCODING: 'utf-8',
     PYTHONUNBUFFERED: '1',
     npm_config_cache: npmCacheDir,
@@ -557,6 +566,8 @@ export async function startBackend(
 
     let started = false;
     let healthCheckInterval: NodeJS.Timeout | null = null;
+    // Shown in the startup error instead of a bare exit code.
+    let lastException: string | null = null;
 
     const startTimeout = setTimeout(() => {
       if (!started) {
@@ -682,6 +693,7 @@ export async function startBackend(
 
     node_process.stderr.on('data', (data) => {
       displayFilteredLogs(data);
+      lastException = lastPythonException(data.toString()) ?? lastException;
 
       if (
         data.toString().includes('Address already in use') ||
@@ -718,7 +730,7 @@ export async function startBackend(
       if (!started) {
         log.info(`Backend exited before ready, cleaning up port ${port}...`);
         await killProcessOnPort(port);
-        reject(new Error(`Backend exited prematurely with code ${code}`));
+        reject(new Error(backendExitMessage(code, lastException)));
       }
     });
   });

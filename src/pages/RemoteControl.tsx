@@ -12,7 +12,10 @@
 // limitations under the License.
 // ========= Copyright 2025-2026 @ Eigent.ai All Rights Reserved. =========
 
+import { WindowTitleBar } from '@/components/Layout/WindowTitleBar';
 import { Button } from '@/components/ui/button';
+import { DsIcon } from '@/components/ui/ds-icon';
+import { formatAppDate } from '@/lib/appDate';
 import {
   completeProjectViewResync,
   importLegacyChatSteps,
@@ -146,7 +149,9 @@ export default function RemoteControlPage() {
         defaultValue: 'History resync required',
       });
     const syncedAt = projectView.lastSyncedAt
-      ? new Date(projectView.lastSyncedAt).toLocaleTimeString(
+      ? formatAppDate(
+          new Date(projectView.lastSyncedAt),
+          { timeStyle: 'medium' },
           i18n.resolvedLanguage || i18n.language
         )
       : t('layout.remote-control-not-synced', {
@@ -695,32 +700,39 @@ export default function RemoteControlPage() {
 
   if (loading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-ds-neutral-subtle-default text-ds-ink-default-default">
-        <Loader2 className="h-5 w-5 animate-spin" />
+      <div className="flex h-full flex-col bg-ds-neutral-subtle-default text-ds-ink-default-default">
+        <WindowTitleBar />
+        <div className="flex min-h-0 flex-1 items-center justify-center">
+          <DsIcon icon={Loader2} className="animate-spin" />
+        </div>
       </div>
     );
   }
 
   if (error || !session) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-ds-neutral-subtle-default px-4 text-ds-ink-default-default">
-        <div className="w-full max-w-md rounded-xl border border-x border-y border-solid border-ds-hairline-default-default bg-ds-neutral-default-default p-5">
-          <h1 className="!text-ds-text-title font-semibold text-ds-ink-default-default">
-            {t('layout.remote-control-unavailable', {
-              defaultValue: 'Remote control unavailable',
-            })}
-          </h1>
-          <p className="mt-2 !text-ds-text-base text-ds-ink-muted-default">
-            {error}
-          </p>
+      <div className="flex h-full flex-col bg-ds-neutral-subtle-default text-ds-ink-default-default">
+        <WindowTitleBar />
+        <div className="flex min-h-0 flex-1 items-center justify-center px-4">
+          <div className="w-full max-w-md rounded-xl border border-x border-y border-solid border-ds-hairline-default-default bg-ds-neutral-default-default p-5">
+            <h1 className="!text-ds-text-title font-semibold text-ds-ink-default-default">
+              {t('layout.remote-control-unavailable', {
+                defaultValue: 'Remote control unavailable',
+              })}
+            </h1>
+            <p className="mt-2 !text-ds-text-base text-ds-ink-muted-default">
+              {error}
+            </p>
+          </div>
         </div>
       </div>
     );
   }
 
   return (
-    <main className="flex min-h-screen bg-ds-neutral-subtle-default text-ds-ink-default-default">
-      <section className="mx-auto flex min-h-screen w-full max-w-4xl flex-col px-4 py-4 sm:px-6">
+    <main className="flex h-full flex-col bg-ds-neutral-subtle-default text-ds-ink-default-default">
+      <WindowTitleBar />
+      <section className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col px-4 py-4 sm:px-6">
         <header className="flex flex-col gap-3 border-x-0 border-t-0 border-b border-solid border-ds-hairline-default-default pb-3">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
@@ -780,7 +792,7 @@ export default function RemoteControlPage() {
                 )
               }
             >
-              <SkipForward className="h-4 w-4" />
+              <DsIcon icon={SkipForward} />
               {t('layout.remote-control-stop-task', {
                 defaultValue: 'Stop task',
               })}
@@ -801,7 +813,7 @@ export default function RemoteControlPage() {
                 )
               }
             >
-              <Ban className="h-4 w-4" />
+              <DsIcon icon={Ban} />
               {t('layout.remote-control-force-stop', {
                 defaultValue: 'Force stop',
               })}
@@ -812,7 +824,7 @@ export default function RemoteControlPage() {
               disabled={!!controlLoading || session.status !== 'active'}
               onClick={extendSession}
             >
-              <Clock3 className="h-4 w-4" />
+              <DsIcon icon={Clock3} />
               {t('layout.remote-control-extend-link', {
                 defaultValue: 'Extend link',
               })}
@@ -823,7 +835,7 @@ export default function RemoteControlPage() {
               disabled={!!controlLoading || session.status !== 'active'}
               onClick={revokeSession}
             >
-              <ShieldX className="h-4 w-4" />
+              <DsIcon icon={ShieldX} />
               {t('layout.remote-control-revoke-link', {
                 defaultValue: 'Revoke link',
               })}
@@ -878,7 +890,7 @@ export default function RemoteControlPage() {
                 size="sm"
                 onClick={() => submit(lastCommand.content)}
               >
-                <RefreshCw className="h-4 w-4" />
+                <DsIcon icon={RefreshCw} />
                 {t('layout.remote-control-resend', {
                   defaultValue: 'Resend',
                 })}
@@ -923,9 +935,9 @@ export default function RemoteControlPage() {
             aria-label={t('layout.send', { defaultValue: 'Send' })}
           >
             {sending ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <DsIcon icon={Loader2} className="animate-spin" />
             ) : (
-              <SendHorizontal className="h-4 w-4" />
+              <DsIcon icon={SendHorizontal} />
             )}
           </Button>
         </form>

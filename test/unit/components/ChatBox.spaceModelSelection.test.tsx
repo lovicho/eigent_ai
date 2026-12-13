@@ -48,12 +48,14 @@ import {
 import i18next from 'i18next';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { modelCredential } from '../helpers/localModels';
 
 // Keep ChatBox, useModelConfigCheck, ChatStore startup, and binding resolution
 // real. Only isolate account/Space containers, HTTP/SSE, and unrelated UI.
 const mocks = vi.hoisted(() => ({
   input: null as any,
   variant: null as any,
+  decisionVariant: null as any,
   snapshot: null as any,
   space: null as any,
   interrupted: null as any,
@@ -71,9 +73,30 @@ const mocks = vi.hoisted(() => ({
   post: vi.fn(),
   realInterrupted: false,
   realTransport: false,
+  idleRunId: null as string | null,
   durableRun: null as any,
   host: null as any,
 }));
+// The user's own models are saved on the device. The app window lists them
+// without a key and a run names one by reference.
+const savedModels = vi.hoisted(() => ({
+  rows: (): any[] => [],
+  error: null as Error | null,
+  reads: 0,
+}));
+vi.mock('@/lib/savedModels', async () => {
+  const { localModelList } = await import('../helpers/localModels');
+  const inventory = async () => {
+    savedModels.reads += 1;
+    if (savedModels.error) throw savedModels.error;
+    const list = localModelList(savedModels.rows());
+    return { records: list.records, keyStorage: list.storage };
+  };
+  return {
+    fetchSavedModelInventory: inventory,
+    fetchSavedModels: async () => (await inventory()).records,
+  };
+});
 vi.mock('@/api/http', () => ({
   fetchGet: (url: string, ...args: unknown[]) => {
     if (url.endsWith('/execution-route'))
@@ -113,7 +136,10 @@ vi.mock('@/store/authStore', () => ({
   useWorkerList: () => [],
 }));
 vi.mock('@/store/projectStore', () => ({
-  useProjectStore: { getState: () => mocks.projectStore },
+  useProjectStore: Object.assign(
+    (selector: any) => selector(mocks.projectStore),
+    { getState: () => mocks.projectStore }
+  ),
   useProjectRuntimeStore: { getState: () => mocks.projectStore },
   waitForPendingStaleRuntimeEviction: vi.fn(async () => undefined),
 }));
@@ -171,6 +197,9 @@ vi.mock('@/hooks/useInterruptedRunStatus', async (load) => {
             run: mocks.interrupted,
             setRun: mocks.setInterrupted,
             refresh: mocks.refreshInterrupted,
+            // The real hook settles once the status loaded and no Run is
+            // still interrupted; mirror that so queued admission can proceed.
+            settled: !mocks.interrupted,
           },
   };
 });
@@ -203,9 +232,24 @@ vi.mock('@/components/ChatBox/ProjectChatContainer', () => ({
 vi.mock('@/components/ChatBox/EventNativeProjectTimeline', () => ({
   EventNativeProjectTimeline: () => null,
 }));
+// The active human decision renders above the composer, which then stays a
+// plain input. Record whichever control currently owns the decision.
+vi.mock('@/components/ChatBox/BottomBox/HumanDecisionCard', () => ({
+  HumanDecisionCard: ({ variant }: any) => {
+    mocks.decisionVariant = variant;
+    return variant?.kind === 'approval' ? (
+      <button
+        disabled={variant.disabled}
+        onClick={() => variant.onApprove('once')}
+      >
+        Approve
+      </button>
+    ) : null;
+  },
+}));
 vi.mock('@/components/ChatBox/BottomBox', () => ({
   default: ({ inputProps, noModelOverlay, variant }: any) => {
-    mocks.variant = variant;
+    mocks.variant = mocks.decisionVariant ?? variant;
     mocks.input = inputProps;
     if (!inputProps) return null;
     return (
@@ -224,14 +268,6 @@ vi.mock('@/components/ChatBox/BottomBox', () => ({
         >
           Follow up
         </button>
-        {variant?.kind === 'approval' ? (
-          <button
-            disabled={variant.disabled}
-            onClick={() => variant.onApprove('once')}
-          >
-            Approve
-          </button>
-        ) : null}
       </div>
     );
   },
@@ -251,6 +287,16 @@ vi.mock('@/lib/events/appEvents', () => ({
   recordFeatureUsed: vi.fn(),
   recordTaskStopped: vi.fn(),
 }));
+vi.mock('@/store/chatStore', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/store/chatStore')>();
+  return {
+    ...actual,
+    // The mocked stream never processes END, so let a test state which
+    // finished Run still holds an idle live transport for a warm follow-up.
+    getIdleSSETransportTaskId: (taskIds: string[]) =>
+      mocks.idleRunId ?? actual.getIdleSSETransportTaskId(taskIds),
+  };
+});
 vi.mock('@/lib/runEvents', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/runEvents')>();
   vi.spyOn(actual.runEventIngressRegistry, 'ensureLocal').mockImplementation(
@@ -285,11 +331,14 @@ describe('ChatBox after an accepted Space model selection', () => {
     resetConnectionConfig();
     mocks.snapshot = null;
     vi.clearAllMocks();
+    savedModels.rows = () => [];
+    savedModels.error = null;
     window.sessionStorage.clear();
     runProjectionStore.clear();
     runDomainEventHub.clear();
     mocks.realInterrupted = false;
     mocks.realTransport = false;
+    mocks.idleRunId = null;
     mocks.durableRun = null;
     mocks.host = null;
     vi.stubGlobal(
@@ -360,6 +409,7 @@ describe('ChatBox after an accepted Space model selection', () => {
     };
     mocks.projectStore = {
       activeProjectId: 'session-1',
+      historyLoadingProjectIds: {},
       projects: { 'session-1': project },
       getActiveChatStore: () => chat,
       getProjectById: () => project,
@@ -426,7 +476,6 @@ describe('ChatBox after an accepted Space model selection', () => {
           value: 'synthetic-cloud-key',
           api_url: 'https://cloud.example.test',
         };
-      if (url === '/api/v1/providers') return { items: [], pages: 1 };
       return [];
     });
     mocks.post.mockImplementation(async (url: string) =>
@@ -1390,12 +1439,8 @@ describe('ChatBox after an accepted Space model selection', () => {
         model_config_dict: { temperature: 0.2 },
       },
     };
-    const get = mocks.get.getMockImplementation()!;
-    mocks.get.mockImplementation(async (...args) =>
-      args[0] === '/api/v1/providers'
-        ? { items: args[1]?.prefer ? [] : [provider], pages: 1 }
-        : get(...args)
-    );
+    // Saved on this device, and not the account's default own model.
+    savedModels.rows = () => [provider];
   }
   it.each([
     { globalModelType: 'cloud', category: 'custom' },
@@ -1431,7 +1476,9 @@ describe('ChatBox after an accepted Space model selection', () => {
         run_id: acceptedRequest.run_id,
         model_type: 'deployment',
         model_platform: acceptedRequest.model_platform,
-        api_key: 'synthetic-custom-key',
+        // The request names the saved model; it carries no key.
+        api_key: '',
+        model_credential: modelCredential(42),
         api_url: 'https://custom.example.test',
         extra_params: { api_mode: 'responses' },
       });
@@ -1834,6 +1881,22 @@ describe('ChatBox after an accepted Space model selection', () => {
   it('automatically admits a queued follow-up using the accepted Session pin', async () => {
     await acceptInitialSpaceRun();
     const pin = { ...project.metadata.modelSelection };
+    // The first Run finished and its consumer idles: a queued follow-up joins
+    // it warm. A consumer still working holds the queue until it is done.
+    const finishedRunId = chat.getState().activeTaskId!;
+    mocks.idleRunId = finishedRunId;
+    const localGet = mocks.localGet.getMockImplementation()!;
+    mocks.localGet.mockImplementation(async (url, ...args) =>
+      url.endsWith('/status')
+        ? {
+            has_lock: true,
+            status: 'done',
+            run_id: finishedRunId,
+            consumer_alive: true,
+            subscriber_count: 1,
+          }
+        : localGet(url, ...args)
+    );
     project.queuedMessages = [
       {
         task_id: 'queued-1',

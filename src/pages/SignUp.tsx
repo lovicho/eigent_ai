@@ -13,6 +13,7 @@
 // ========= Copyright 2025-2026 @ Eigent.ai All Rights Reserved. =========
 
 import { Button } from '@/components/ui/button';
+import { DsIcon } from '@/components/ui/ds-icon';
 import { SITE_URL } from '@/lib';
 import { recordSignUpFailed } from '@/lib/events/appEvents';
 import { useAuthStore } from '@/store/authStore';
@@ -304,7 +305,7 @@ export default function SignUp() {
     <div className="relative flex h-full flex-col overflow-hidden">
       {/* Titlebar with drag region and window controls */}
       <div
-        className="absolute top-0 right-0 left-0 z-50 flex !h-9 items-center justify-between py-1 pl-2"
+        className="window-chrome-safe-area absolute top-0 left-0 z-50 flex !h-10 items-center justify-between py-1 pl-2"
         id="signup-titlebar"
         ref={titlebarRef}
         style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
@@ -429,9 +430,9 @@ export default function SignUp() {
                   note={errors.password}
                   backIcon={
                     hidePassword ? (
-                      <Eye className="h-5 w-5" />
+                      <DsIcon icon={Eye} />
                     ) : (
-                      <EyeOff className="h-5 w-5" />
+                      <DsIcon icon={EyeOff} />
                     )
                   }
                   onBackIconClick={() => setHidePassword(!hidePassword)}

@@ -13,11 +13,17 @@
 // ========= Copyright 2025-2026 @ Eigent.ai All Rights Reserved. =========
 
 import Workspace from '@/components/Workspace';
+import { getAccountEnvironmentKey } from '@/lib/authEnvironment';
 import { notifyError } from '@/lib/notifyError';
 import { errorCopy } from '@/lib/usageErrors';
 import { closeSSEConnectionsForTasks, useChatStore } from '@/store/chatStore';
 import { useCloudModelStore } from '@/store/cloudModelStore';
 import { setConnectionConfig } from '@/store/connectionStore';
+import {
+  resetSessionDrafts,
+  sessionDraftKey,
+  useSessionDraftStore,
+} from '@/store/sessionDraftStore';
 import { useUsageNoticeStore } from '@/store/usageNoticeStore';
 import {
   act,
@@ -30,6 +36,7 @@ import {
 } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { modelCredential } from '../helpers/localModels';
 
 const mocks = vi.hoisted(() => ({
   auth: {} as any,
@@ -47,6 +54,26 @@ const mocks = vi.hoisted(() => ({
   realTransport: false,
 }));
 
+// The user's own models are saved on the device. The app window lists them
+// without a key and a run names one by reference.
+const savedModels = vi.hoisted(() => ({
+  rows: (): any[] => [],
+  error: null as Error | null,
+  reads: 0,
+}));
+vi.mock('@/lib/savedModels', async () => {
+  const { localModelList } = await import('../helpers/localModels');
+  const inventory = async () => {
+    savedModels.reads += 1;
+    if (savedModels.error) throw savedModels.error;
+    const list = localModelList(savedModels.rows());
+    return { records: list.records, keyStorage: list.storage };
+  };
+  return {
+    fetchSavedModelInventory: inventory,
+    fetchSavedModels: async () => (await inventory()).records,
+  };
+});
 vi.mock('@/api/http', () => ({
   fetchGet: (url: string, ...args: unknown[]) => {
     if (url === '/executions/capabilities')
@@ -143,12 +170,6 @@ vi.mock('@/lib/runEvents', () => ({
   },
 }));
 vi.mock('@/components/AddWorker', () => ({ AddWorker: () => null }));
-vi.mock('@/components/Workspace/SingleAgentList', () => ({
-  SingleAgentList: () => null,
-}));
-vi.mock('@/components/Workspace/WorkforceAgentList', () => ({
-  WorkforceAgentList: () => null,
-}));
 
 const attachment = {
   fileName: 'fixture.txt',
@@ -223,6 +244,7 @@ describe('Workspace quota preview through real Space creation and Chat startup',
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetSessionDrafts();
     mocks.lateHeader.mockReset();
     mocks.realTransport = false;
     mocks.input = null;
@@ -269,6 +291,9 @@ describe('Workspace quota preview through real Space creation and Chat startup',
       is_valid: 2,
       encrypted_config: { api_mode: 'responses' },
     };
+    // The one saved model is also the account's default own model.
+    savedModels.rows = () => [{ ...provider, prefer: true }];
+    savedModels.error = null;
     const space = {
       id: 'space-1',
       userId: 'account-a',
@@ -287,7 +312,11 @@ describe('Workspace quota preview through real Space creation and Chat startup',
     mocks.pageStore = {
       activeWorkspaceTab: 'workforce',
       workspaceChatFocusRequestId: 0,
-      setActiveWorkspaceTab: vi.fn(),
+      setActiveWorkspaceTab: vi.fn((tab: string) => {
+        mocks.pageStore.activeWorkspaceTab = tab;
+      }),
+      markSessionTaskStarted: vi.fn(),
+      handOffNewSessionDraft: vi.fn(),
     };
     chat = useChatStore();
     mocks.projectStore = {
@@ -355,7 +384,6 @@ describe('Workspace quota preview through real Space creation and Chat startup',
       throw new Error(`Unexpected local request: ${url}`);
     });
     mocks.get.mockImplementation(async (url) => {
-      if (url === '/api/v1/providers') return { items: [provider], pages: 1 };
       if (url === '/api/v1/cloud-models')
         return { models: [cloud('global'), cloud('space-model')] };
       if (url === '/api/v1/user/key')
@@ -389,9 +417,10 @@ describe('Workspace quota preview through real Space creation and Chat startup',
     vi.unstubAllGlobals();
   });
 
+  let composerTab = 'workforce';
   function mount(variant: (typeof variants)[number] = 'workspace') {
-    mocks.pageStore.activeWorkspaceTab =
-      variant === 'new-project' ? variant : 'workforce';
+    composerTab = variant === 'new-project' ? variant : 'workforce';
+    mocks.pageStore.activeWorkspaceTab = composerTab;
     // Enter a real draft before the cached incident reaches this composer;
     // disabled inputs must not be bypassed to seed text in the blocked state.
     const incidents = useUsageNoticeStore.getState().incidents;
@@ -428,7 +457,31 @@ describe('Workspace quota preview through real Space creation and Chat startup',
     expect(screen.getByLabelText('Draft attachments')).toHaveTextContent(
       'fixture.txt'
     );
-    expect(mocks.pageStore.setActiveWorkspaceTab).not.toHaveBeenCalled();
+    // A failed start may open its Session first, then returns to this page.
+    expect(mocks.pageStore.activeWorkspaceTab).toBe(composerTab);
+  }
+  // A start that fails after its Session opened keeps the user there, with the
+  // message waiting in that Session's composer.
+  function expectStayedInFailedSession() {
+    expect(mocks.pageStore.activeWorkspaceTab).toBe('project');
+    expect(
+      useSessionDraftStore.getState().drafts[
+        sessionDraftKey(
+          getAccountEnvironmentKey(mocks.auth),
+          mocks.projectStore.activeProjectId
+        )
+      ]?.text
+    ).toBe(question);
+  }
+  // Retrying from the composer means going back to it and drafting again.
+  function redraftFromComposer() {
+    act(() => {
+      mocks.pageStore.activeWorkspaceTab = composerTab;
+    });
+    fireEvent.change(screen.getByLabelText('Session message'), {
+      target: { value: question },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Attach file' }));
   }
   const createdProject = () =>
     mocks.projectStore.projects[mocks.projectStore.activeProjectId];
@@ -473,7 +526,7 @@ describe('Workspace quota preview through real Space creation and Chat startup',
       fireEvent.click(screen.getByRole('button', { name: 'Send' }));
       await waitFor(() => expect(notifyError).toHaveBeenCalledOnce());
       expect(delivery).not.toHaveBeenCalled();
-      expectDraftRetained();
+      expectStayedInFailedSession();
       const failedProject = createdProject();
       expect(failedProject.metadata).toMatchObject({
         spaceModelDefaultPending: true,
@@ -483,12 +536,13 @@ describe('Workspace quota preview through real Space creation and Chat startup',
       const failedRun = mocks.sse.mock.calls[0][0].body.run_id;
       expect(chat.getState().tasks[failedRun].isPending).toBe(false);
       act(() => useUsageNoticeStore.setState({ incidents: [] }));
+      redraftFromComposer();
       await waitFor(() =>
         expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
       );
       fireEvent.click(screen.getByRole('button', { name: 'Send' }));
       await waitFor(() =>
-        expect(mocks.pageStore.setActiveWorkspaceTab).toHaveBeenCalledWith(
+        expect(mocks.pageStore.setActiveWorkspaceTab).toHaveBeenLastCalledWith(
           'project'
         )
       );
@@ -545,17 +599,18 @@ describe('Workspace quota preview through real Space creation and Chat startup',
           screen.getByRole('button', { name: 'Select model' })
         ).toBeEnabled()
       );
-      expectDraftRetained();
+      expectStayedInFailedSession();
       expect(mocks.projectStore.createProject).toHaveBeenCalledOnce();
       expect(mocks.sse).toHaveBeenCalledOnce();
       expect(mocks.projectStore.setProjectModel).not.toHaveBeenCalled();
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       expect(screen.getByLabelText('Session message')).toBeEnabled();
+      redraftFromComposer();
       expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
 
       fireEvent.click(screen.getByRole('button', { name: 'Send' }));
       await waitFor(() =>
-        expect(mocks.pageStore.setActiveWorkspaceTab).toHaveBeenCalledWith(
+        expect(mocks.pageStore.setActiveWorkspaceTab).toHaveBeenLastCalledWith(
           'project'
         )
       );
@@ -620,7 +675,7 @@ describe('Workspace quota preview through real Space creation and Chat startup',
       ).toBeEnabled();
       fireEvent.click(screen.getByRole('button', { name: 'Send' }));
       await waitFor(() =>
-        expect(mocks.pageStore.setActiveWorkspaceTab).toHaveBeenCalledWith(
+        expect(mocks.pageStore.setActiveWorkspaceTab).toHaveBeenLastCalledWith(
           'project'
         )
       );
@@ -635,9 +690,14 @@ describe('Workspace quota preview through real Space creation and Chat startup',
       expect(mocks.sse.mock.calls[0][0].body).toMatchObject({
         model_type: 'deployment',
         model_platform: platform,
-        api_key: 'synthetic-custom-key',
+        // The request names the saved model; it carries no key.
+        api_key: '',
+        model_credential: modelCredential(42),
         workspace_model_selection: installed,
       });
+      expect(JSON.stringify(mocks.sse.mock.calls[0][0].body)).not.toContain(
+        'synthetic-custom-key'
+      );
       expect(createdProject().metadata.modelSelection).toMatchObject({
         modelType: category,
         provider_id: 42,
@@ -728,7 +788,7 @@ describe('Workspace quota preview through real Space creation and Chat startup',
 
       fireEvent.click(screen.getByRole('button', { name: 'Send' }));
       await waitFor(() =>
-        expect(mocks.pageStore.setActiveWorkspaceTab).toHaveBeenCalledWith(
+        expect(mocks.pageStore.setActiveWorkspaceTab).toHaveBeenLastCalledWith(
           'project'
         )
       );
@@ -737,7 +797,8 @@ describe('Workspace quota preview through real Space creation and Chat startup',
       expect(mocks.sse.mock.calls[0][0].body).toMatchObject({
         model_type: 'deployment',
         model_platform: 'azure',
-        api_key: 'synthetic-custom-key',
+        api_key: '',
+        model_credential: modelCredential(42),
       });
       expect(createdProject().metadata.modelSelection).toMatchObject({
         modelType: 'custom',
@@ -786,7 +847,7 @@ describe('Workspace quota preview through real Space creation and Chat startup',
       releasePreflight();
     });
     await waitFor(() =>
-      expect(mocks.pageStore.setActiveWorkspaceTab).toHaveBeenCalledWith(
+      expect(mocks.pageStore.setActiveWorkspaceTab).toHaveBeenLastCalledWith(
         'project'
       )
     );
@@ -857,7 +918,7 @@ describe('Workspace quota preview through real Space creation and Chat startup',
         mocks.projectStore.setProjectModelAdmission
       ).not.toHaveBeenCalled();
       expect(createdProject().metadata.modelSelection).toBeUndefined();
-      expectDraftRetained();
+      expectStayedInFailedSession();
     }
   );
 
@@ -900,7 +961,7 @@ describe('Workspace quota preview through real Space creation and Chat startup',
       expect(createdProject().metadata.spaceModelDefaultPending).toBe(true);
       expect(createdProject().metadata.spaceModelAdmissionRunId).toBeNull();
       expect(mocks.get).not.toHaveBeenCalledWith('/api/v1/user/key');
-      expectDraftRetained();
+      expectStayedInFailedSession();
     }
   );
 });

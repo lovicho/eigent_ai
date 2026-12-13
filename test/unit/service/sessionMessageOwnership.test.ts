@@ -24,6 +24,7 @@ import {
   submitWorkspaceSessionDraft,
 } from '@/service/sessionMessage';
 import { useAuthStore } from '@/store/authStore';
+import { usePageTabStore } from '@/store/pageTabStore';
 import { beforeEach, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -43,6 +44,32 @@ vi.mock('@/api/http', () => ({
   fetchPost: mocks.post,
   proxyFetchPost: mocks.prefer,
   proxyFetchGet: mocks.configs,
+}));
+// Search settings are read from this device.
+vi.mock('@/lib/deviceSettings', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/deviceSettings')>()),
+  listConnectorSettings: mocks.configs,
+}));
+// The user's own models and their default are saved on this device. Saving
+// the default is the write these tests order against the first message.
+const savedModels = Array.from({ length: 9 }, (_, index) => ({
+  id: index + 1,
+  server_id: index + 1,
+  provider_name: 'openai',
+}));
+vi.mock('@/lib/savedModels', () => ({
+  fetchSavedModels: async () => savedModels,
+}));
+vi.mock('@/lib/configuredModels', () => ({
+  fetchConfiguredProviders: async () => savedModels,
+  setConfiguredProviderDefault: (provider: { id: number }) =>
+    mocks.prefer('default', { provider_id: provider.id }),
+}));
+vi.mock('@/lib/modelProviderRegistration', () => ({
+  registerModelConfiguration: async () => null,
+}));
+vi.mock('@/lib/modelConfigurationStore', () => ({
+  modelAccountScope: async () => 'a'.repeat(64),
 }));
 vi.mock('@/store/authStore', async () => {
   const { create } = await import('zustand');
@@ -178,6 +205,14 @@ it('keeps first-send selection while a newer default choice is being saved', asy
   await submit;
   expect(saved.modelSelection.provider_id).toBe(2);
   expect(mocks.prefer.mock.calls.map((c) => c[1].provider_id)).toEqual([2, 3]);
+});
+it('signals the Session layout when a managed task starts', async () => {
+  usePageTabStore.setState({ sessionTaskStartedProjectIds: {} });
+  const draft = createWorkspaceSessionDraft('space', 'draft', 'high');
+  await submitWorkspaceSessionDraft(draft);
+  expect(usePageTabStore.getState().sessionTaskStartedProjectIds).toEqual({
+    [draft.intent.scope.projectId]: true,
+  });
 });
 it('keeps a rejected selection from falling back to the old default or creating a Session', async () => {
   mocks.prefer.mockRejectedValue(new Error('synthetic save failure'));

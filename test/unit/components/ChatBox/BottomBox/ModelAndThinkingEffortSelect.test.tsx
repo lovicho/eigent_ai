@@ -50,7 +50,29 @@ const mocks = vi.hoisted(() => ({
   },
   spaceDefaultPending: false,
   spaceId: 'space-1',
+  spaceChoice: null as null | Record<string, unknown>,
+  setSpaceModelChoice: vi.fn(),
 }));
+// The user's own models are saved on the device. The app window lists them
+// without a key and a run names one by reference.
+const savedModels = vi.hoisted(() => ({
+  rows: (): any[] => [],
+  error: null as Error | null,
+  reads: 0,
+}));
+vi.mock('@/lib/savedModels', async () => {
+  const { localModelList } = await import('../../../helpers/localModels');
+  const inventory = async () => {
+    savedModels.reads += 1;
+    if (savedModels.error) throw savedModels.error;
+    const list = localModelList(savedModels.rows());
+    return { records: list.records, keyStorage: list.storage };
+  };
+  return {
+    fetchSavedModelInventory: inventory,
+    fetchSavedModels: async () => (await inventory()).records,
+  };
+});
 vi.mock('@/api/http', () => ({
   proxyFetchGet: mocks.get,
   proxyFetchPost: mocks.post,
@@ -89,7 +111,18 @@ vi.mock('@/store/projectRuntimeStore', () => ({
 }));
 vi.mock('@/store/spaceStore', () => ({
   useSpaceStore: (selector: (state: unknown) => unknown) =>
-    selector({ projectIdIndex: {}, projectsBySpaceId: {} }),
+    selector({
+      activeSpaceId: 'space-1',
+      projectIdIndex: {},
+      projectsBySpaceId: {},
+      spaces: {
+        'space-1': { metadata: { modelSelection: mocks.spaceChoice } },
+      },
+    }),
+}));
+vi.mock('@/lib/spaceModelChoice', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/spaceModelChoice')>()),
+  setSpaceModelChoice: mocks.setSpaceModelChoice,
 }));
 vi.mock('@/store/settingsStore', () => ({ openSettings: mocks.openSettings }));
 const records = [
@@ -125,8 +158,11 @@ beforeEach(() => {
   mocks.selection = null;
   mocks.spaceDefaultPending = false;
   mocks.spaceId = 'space-1';
+  mocks.spaceChoice = null;
   mocks.auth.modelType = 'cloud';
-  mocks.get.mockResolvedValue({ items: records });
+  savedModels.rows = () => records;
+  savedModels.error = null;
+  mocks.get.mockResolvedValue({ items: [] });
   mocks.post.mockResolvedValue({});
   useModelVisibilityStore.setState({ hiddenByAccount: {} });
   useUsageNoticeStore.setState({ subscription: { plan_key: 'free' } });
@@ -169,6 +205,40 @@ describe('Configured model input menu', () => {
       modelType: 'cloud',
       cloud_model_type: 'gpt',
     });
+    expect(mocks.setSpaceModelChoice).toHaveBeenCalledWith('space-1', {
+      modelType: 'cloud',
+      cloud_model_type: 'gpt',
+    });
+  });
+  it("shows a pending Session on its Space's saved model", () => {
+    mocks.spaceDefaultPending = true;
+    mocks.spaceChoice = {
+      modelType: 'custom',
+      provider_id: 2,
+      model_platform: 'openai',
+      model_type: 'personal-model',
+    };
+    render(
+      <ModelAndThinkingEffortSelect
+        projectId="session"
+        thinkingEffort={undefined}
+      />
+    );
+    expect(
+      screen.getByRole('button', { name: /select model/i })
+    ).toHaveTextContent('personal-model');
+  });
+  it("keeps an older unpinned Session off its Space's saved model", () => {
+    mocks.spaceChoice = { modelType: 'cloud', cloud_model_type: 'claude' };
+    render(
+      <ModelAndThinkingEffortSelect
+        projectId="session"
+        thinkingEffort={undefined}
+      />
+    );
+    expect(
+      screen.getByRole('button', { name: /select model/i })
+    ).toHaveTextContent('GPT');
   });
   it('shows a single model list grouped by provider without unconfigured or invalid providers', async () => {
     render(
@@ -238,22 +308,48 @@ describe('Configured model input menu', () => {
       model_platform: 'openai',
       model_type: 'personal-model',
     });
+    expect(mocks.setSpaceModelChoice).toHaveBeenCalledWith('space-1', {
+      modelType: 'custom',
+      provider_id: 2,
+      model_platform: 'openai',
+      model_type: 'personal-model',
+    });
     expect(mocks.post).not.toHaveBeenCalled();
     expect(mocks.auth.setModelType).not.toHaveBeenCalled();
     expect(effort).not.toHaveBeenCalled();
   });
-  it('updates the home default by saved record ID', async () => {
+  it('saves a new-Session pick to the active Space, never the global default', async () => {
     render(<ModelAndThinkingEffortSelect thinkingEffort={undefined} />);
     await open();
     fireEvent.click(
       screen.getByRole('menuitemradio', { name: /personal-model/ })
     );
-    await waitFor(() =>
-      expect(mocks.post).toHaveBeenCalledWith('/api/v1/provider/prefer', {
-        provider_id: 2,
-      })
-    );
-    expect(mocks.auth.setModelType).toHaveBeenCalledWith('custom');
+    expect(mocks.setSpaceModelChoice).toHaveBeenCalledWith('space-1', {
+      modelType: 'custom',
+      provider_id: 2,
+      model_platform: 'openai',
+      model_type: 'personal-model',
+    });
+    expect(mocks.setProjectModel).not.toHaveBeenCalled();
+    expect(mocks.post).not.toHaveBeenCalled();
+    expect(mocks.auth.setModelType).not.toHaveBeenCalled();
+    expect(mocks.auth.setCloudModelType).not.toHaveBeenCalled();
+  });
+  it("shows the new-Session composer on the active Space's saved model", async () => {
+    mocks.spaceChoice = {
+      modelType: 'custom',
+      provider_id: 2,
+      model_platform: 'openai',
+      model_type: 'personal-model',
+    };
+    render(<ModelAndThinkingEffortSelect thinkingEffort={undefined} />);
+    expect(
+      screen.getByRole('button', { name: /select model/i })
+    ).toHaveTextContent('personal-model');
+    await open('personal-model');
+    expect(
+      screen.getByRole('menuitemradio', { name: /personal-model/ })
+    ).toHaveAttribute('aria-checked', 'true');
   });
   it('changes effort independently of the selected model', async () => {
     const onChange = vi.fn();
@@ -350,28 +446,27 @@ describe('Configured model input menu', () => {
     });
   });
   it('tells repeated configurations of one model apart', async () => {
-    mocks.get.mockResolvedValue({
-      items: [
-        ...records,
-        {
-          id: 5,
-          provider_name: 'openai',
-          model_type: 'personal-model',
-          api_key: 'test-c',
-          is_valid: 2,
-        },
-      ],
-    });
+    savedModels.rows = () => [
+      ...records,
+      {
+        id: 5,
+        provider_name: 'openai',
+        model_type: 'personal-model',
+        api_key: 'test-c',
+        is_valid: 2,
+      },
+    ];
     render(<ModelAndThinkingEffortSelect thinkingEffort={undefined} />);
     const user = await openRoot();
     await user.hover(screen.getByRole('menuitem', { name: 'GPT' }));
     expect(
       await screen.findByRole('menuitemradio', {
-        name: 'personal-model · …st-b',
+        // Told apart by position: no part of a key is shown.
+        name: 'personal-model · #1',
       })
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('menuitemradio', { name: 'personal-model · …st-c' })
+      screen.getByRole('menuitemradio', { name: 'personal-model · #2' })
     ).toBeInTheDocument();
     expect(
       screen.getByRole('menuitemradio', { name: 'work-model' })

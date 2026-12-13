@@ -23,6 +23,7 @@ import {
   CommandItem,
   CommandList,
 } from '@/components/ui/command';
+import { DsIcon } from '@/components/ui/ds-icon';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -103,12 +104,26 @@ export type TriggerConfigSchema = {
   $defs?: Record<string, any>;
 };
 
+/** A setting the server keeps for a trigger. Its value is never returned. */
 type SavedConfig = {
   id: number;
   config_group: string;
   config_name: string;
-  config_value: string;
+  /** False for a record the server lists without a value behind it. */
+  is_set: boolean;
 };
+
+/**
+ * The only settings a trigger form saves on the server: the server needs
+ * them to answer the service that calls it. Every other setting stays on
+ * this device.
+ */
+const SERVER_HELD_SETTINGS = new Set([
+  'SLACK_BOT_TOKEN',
+  'SLACK_SIGNING_SECRET',
+]);
+
+const SAVED_VALUE_MASK = '••••••••••••••••';
 
 type DynamicTriggerConfigProps = {
   triggerType: TriggerType;
@@ -155,30 +170,26 @@ const TextInputField: React.FC<FieldProps> = ({
   const [showSecret, setShowSecret] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [touched, setTouched] = useState(false);
-  const [savedValue, setSavedValue] = useState<string | null>(null);
 
   const isSecret = schema['ui:widget:type'] === 'secret';
   const hasApiEndpoint = !!schema['api:POST'];
   const savedConfig = savedConfigs[fieldKey];
-  const isSaved = !!savedConfig;
+  const isSaved = Boolean(savedConfig?.is_set);
 
   useEffect(() => {
     if (isSaved && savedConfig) {
-      // Store the actual saved value for the eye toggle
-      setSavedValue(savedConfig.config_value);
-      // Show masked value in the input
-      setLocalValue('••••••••••••••••');
+      // A saved value is not returned; the field shows that one is saved.
+      setLocalValue(SAVED_VALUE_MASK);
     } else if (value) {
       setLocalValue(value);
-      setSavedValue(null);
     } else {
       setLocalValue('');
-      setSavedValue(null);
     }
   }, [value, isSaved, savedConfig]);
 
   const handleSave = async () => {
-    if (!localValue || localValue === '••••••••••••••••') {
+    // Only a newly typed value is sent.
+    if (!localValue || localValue === SAVED_VALUE_MASK) {
       toast.error(t('triggers.dynamic.enter-value'));
       return;
     }
@@ -193,9 +204,10 @@ const TextInputField: React.FC<FieldProps> = ({
     setIsSaving(true);
     try {
       await onSaveConfig(fieldKey, localValue);
-      setSavedValue(localValue);
-      setLocalValue('••••••••••••••••');
+      setLocalValue(SAVED_VALUE_MASK);
       setShowSecret(false);
+    } catch {
+      // The form already reported the failure; the typed value stays.
     } finally {
       setIsSaving(false);
     }
@@ -212,14 +224,9 @@ const TextInputField: React.FC<FieldProps> = ({
   };
 
   const handleToggleSecret = () => {
+    // There is nothing to reveal behind a saved value.
+    if (localValue === SAVED_VALUE_MASK) return;
     setShowSecret(!showSecret);
-    if (!showSecret && savedValue) {
-      // When showing, display the actual saved value
-      setLocalValue(savedValue);
-    } else if (showSecret && isSaved) {
-      // When hiding and saved, show mask
-      setLocalValue('••••••••••••••••');
-    }
   };
 
   const label = schema['ui:label']
@@ -258,11 +265,7 @@ const TextInputField: React.FC<FieldProps> = ({
               onClick={handleToggleSecret}
               className="absolute top-1/2 right-3 -translate-y-1/2 text-ds-ink-default-default hover:text-ds-ink-default-hover"
             >
-              {showSecret ? (
-                <EyeOff className="h-4 w-4" />
-              ) : (
-                <Eye className="h-4 w-4" />
-              )}
+              {showSecret ? <DsIcon icon={EyeOff} /> : <DsIcon icon={Eye} />}
             </button>
           )}
         </div>
@@ -274,15 +277,15 @@ const TextInputField: React.FC<FieldProps> = ({
             disabled={disabled || isSaving}
           >
             {isSaving ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <DsIcon icon={Loader2} className="animate-spin" />
             ) : isSaved ? (
               <>
-                <Save className="mr-1 h-4 w-4" />
+                <DsIcon icon={Save} className="mr-1" />
                 {t('triggers.dynamic.update')}
               </>
             ) : (
               <>
-                <Plus className="mr-1 h-4 w-4" />
+                <DsIcon icon={Plus} className="mr-1" />
                 {t('triggers.dynamic.add')}
               </>
             )}
@@ -291,7 +294,7 @@ const TextInputField: React.FC<FieldProps> = ({
       </div>
       {showError && (
         <p className="flex items-center gap-1 !text-ds-text-meta text-ds-text-error-strong-default">
-          <CircleAlert className="h-3 w-3" />
+          <DsIcon icon={CircleAlert} recipe="main-compact" />
           {validationError}
         </p>
       )}
@@ -418,7 +421,7 @@ const MultiSelectField: React.FC<FieldProps> = ({
             </span>
           ) : isLoading ? (
             <span className="flex items-center gap-2">
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <DsIcon icon={Loader2} className="animate-spin" />
               {t('triggers.dynamic.loading')}
             </span>
           ) : (
@@ -446,7 +449,7 @@ const MultiSelectField: React.FC<FieldProps> = ({
                       )}
                     >
                       {selectedValues.includes(option.value) && (
-                        <Check className="h-3 w-3" />
+                        <DsIcon icon={Check} recipe="main-compact" />
                       )}
                     </div>
                     {option.label}
@@ -459,7 +462,7 @@ const MultiSelectField: React.FC<FieldProps> = ({
       </Popover>
       {showError && (
         <p className="flex items-center gap-1 !text-ds-text-meta text-ds-text-error-strong-default">
-          <CircleAlert className="h-3 w-3" />
+          <DsIcon icon={CircleAlert} recipe="main-compact" />
           {errorMessage}
         </p>
       )}
@@ -478,7 +481,7 @@ const MultiSelectField: React.FC<FieldProps> = ({
                 onClick={() => handleToggle(val)}
               >
                 {opt?.label || val}
-                <X className="ml-1 h-3 w-3" />
+                <DsIcon icon={X} recipe="main-compact" className="ml-1" />
               </Badge>
             );
           })}
@@ -581,18 +584,18 @@ const MultiTextInputField: React.FC<FieldProps> = ({
           onClick={handleAdd}
           disabled={disabled || !newValue.trim()}
         >
-          <Plus className="h-4 w-4" />
+          <DsIcon icon={Plus} />
         </Button>
       </div>
       {itemError && (
         <p className="flex items-center gap-1 !text-ds-text-meta text-ds-text-error-strong-default">
-          <CircleAlert className="h-3 w-3" />
+          <DsIcon icon={CircleAlert} recipe="main-compact" />
           {itemError}
         </p>
       )}
       {showError && !itemError && (
         <p className="flex items-center gap-1 !text-ds-text-meta text-ds-text-error-strong-default">
-          <CircleAlert className="h-3 w-3" />
+          <DsIcon icon={CircleAlert} recipe="main-compact" />
           {validationError}
         </p>
       )}
@@ -608,7 +611,7 @@ const MultiTextInputField: React.FC<FieldProps> = ({
               onClick={() => handleRemove(val)}
             >
               {val}
-              <X className="ml-1 h-3 w-3" />
+              <DsIcon icon={X} recipe="main-compact" className="ml-1" />
             </Badge>
           ))}
         </div>
@@ -699,7 +702,7 @@ const NumberInputField: React.FC<FieldProps> = ({
       />
       {showError && (
         <p className="flex items-center gap-1 !text-ds-text-meta text-ds-text-error-strong-default">
-          <CircleAlert className="h-3 w-3" />
+          <DsIcon icon={CircleAlert} recipe="main-compact" />
           {validationError}
         </p>
       )}
@@ -899,7 +902,7 @@ export const DynamicTriggerConfig: React.FC<DynamicTriggerConfigProps> = ({
 
     Object.entries(schema.properties).forEach(([key, prop]) => {
       // Skip credential fields that are saved via API
-      if (prop.config_group && prop['api:POST'] && savedConfigs[key]) {
+      if (prop.config_group && prop['api:POST'] && savedConfigs[key]?.is_set) {
         return;
       }
 
@@ -947,9 +950,22 @@ export const DynamicTriggerConfig: React.FC<DynamicTriggerConfigProps> = ({
       if (response && Array.isArray(response)) {
         const configs: Record<string, SavedConfig> = {};
         response.forEach((config: SavedConfig) => {
-          configs[config.config_name] = config;
+          // "Saved" comes from the server's own flag; a server that does
+          // not send the flag lists only what is saved.
+          if (SERVER_HELD_SETTINGS.has(config.config_name)) {
+            configs[config.config_name] = {
+              id: config.id,
+              config_group: config.config_group,
+              config_name: config.config_name,
+              is_set: (config.is_set as boolean | undefined) !== false,
+            };
+          }
         });
-        setSavedConfigs((prev) => ({ ...prev, ...configs }));
+        setSavedConfigs((prev) => {
+          const next = { ...prev };
+          SERVER_HELD_SETTINGS.forEach((name) => delete next[name]);
+          return { ...next, ...configs };
+        });
       }
     } catch (error) {
       console.error('Failed to fetch saved configs:', error);
@@ -996,7 +1012,7 @@ export const DynamicTriggerConfig: React.FC<DynamicTriggerConfigProps> = ({
       .filter(([_, prop]) => prop.config_group && prop['api:POST'])
       .map(([key]) => key);
 
-    return credentialFields.every((key) => savedConfigs[key]);
+    return credentialFields.every((key) => savedConfigs[key]?.is_set);
   }, [schema, savedConfigs]);
 
   // Fetch saved configs for credential fields
@@ -1033,28 +1049,39 @@ export const DynamicTriggerConfig: React.FC<DynamicTriggerConfigProps> = ({
 
     const configGroup = prop.config_group || 'default';
     const existingConfig = savedConfigs[key];
+    const payload = {
+      config_group: configGroup,
+      config_name: key,
+      config_value: configValue,
+    };
 
     try {
+      if (!SERVER_HELD_SETTINGS.has(key)) {
+        throw new Error('This setting is not saved on the server');
+      }
       if (existingConfig) {
-        await proxyFetchPut(`/api/v1/configs/${existingConfig.id}`, {
-          config_group: configGroup,
-          config_name: key,
-          config_value: configValue,
-        });
+        await proxyFetchPut(`/api/v1/configs/${existingConfig.id}`, payload);
         toast.success(t('triggers.dynamic.config-updated'));
       } else {
-        const response = await proxyFetchPost('/api/v1/configs', {
-          config_group: configGroup,
-          config_name: key,
-          config_value: configValue,
-        });
-        setSavedConfigs((prev) => ({ ...prev, [key]: response }));
+        const response = await proxyFetchPost('/api/v1/configs', payload);
+        if (typeof response?.id === 'number') {
+          setSavedConfigs((prev) => ({
+            ...prev,
+            [key]: {
+              id: response.id,
+              config_group: configGroup,
+              config_name: key,
+              is_set: true,
+            },
+          }));
+        }
         toast.success(t('triggers.dynamic.config-saved'));
       }
       // Refetch configs
       fetchSavedConfigs(configGroup);
     } catch (error) {
-      console.error('Failed to save config:', error);
+      // Never log the request: it carries the value that was typed.
+      console.error('Failed to save config:', key);
       toast.error(t('triggers.dynamic.config-save-error'));
       throw error;
     }
@@ -1126,7 +1153,10 @@ export const DynamicTriggerConfig: React.FC<DynamicTriggerConfigProps> = ({
   if (isLoadingSchema) {
     return (
       <div className="flex items-center justify-center py-8">
-        <Loader2 className="h-6 w-6 animate-spin text-ds-ink-muted-default" />
+        <DsIcon
+          icon={Loader2}
+          className="animate-spin text-ds-ink-muted-default"
+        />
         <span className="ml-2 text-ds-ink-muted-default">
           {t('triggers.dynamic.loading-config')}
         </span>
@@ -1155,7 +1185,10 @@ export const DynamicTriggerConfig: React.FC<DynamicTriggerConfigProps> = ({
                 {t('triggers.dynamic.credentials')}
               </Label>
               <TooltipSimple content={t('triggers.dynamic.credentials-notice')}>
-                <CircleAlert className="h-4 w-4 cursor-pointer text-ds-ink-default-default" />
+                <DsIcon
+                  icon={CircleAlert}
+                  className="cursor-pointer text-ds-ink-default-default"
+                />
               </TooltipSimple>
             </div>
           )}
@@ -1163,7 +1196,10 @@ export const DynamicTriggerConfig: React.FC<DynamicTriggerConfigProps> = ({
 
           {hasAllCredentialsSaved() && (
             <div className="flex items-center gap-2 rounded-lg bg-ds-bg-status-completed-subtle-default/20 p-2">
-              <Check className="h-4 w-4 text-ds-icon-status-completed-default-default" />
+              <DsIcon
+                icon={Check}
+                className="text-ds-icon-status-completed-default-default"
+              />
               <span className="text-sm text-ds-text-status-completed-strong-default">
                 {t('triggers.dynamic.credentials-saved')}
               </span>

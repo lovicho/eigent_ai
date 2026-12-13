@@ -14,9 +14,11 @@
 
 import { useChatStore } from '@/store/chatStore';
 import { useCloudModelStore } from '@/store/cloudModelStore';
+import { usePageTabStore } from '@/store/pageTabStore';
 import { useUsageNoticeStore } from '@/store/usageNoticeStore';
 import { ChatTaskStatus } from '@/types/constants';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { modelCredential } from '../helpers/localModels';
 const mocks = vi.hoisted(() => ({
   auth: {} as any,
   projectStore: {} as any,
@@ -24,7 +26,35 @@ const mocks = vi.hoisted(() => ({
   localGet: vi.fn(),
   sse: vi.fn(),
   post: vi.fn(),
+  spaces: {} as Record<string, any>,
+  updateSpaceOnServer: vi.fn(async () => {}),
+  toastWarning: vi.fn(),
+  savedModels: {
+    rows: (): any[] => [],
+    error: null as Error | null,
+  },
 }));
+vi.mock('sonner', () => ({
+  toast: Object.assign(vi.fn(), {
+    warning: mocks.toastWarning,
+    error: vi.fn(),
+    success: vi.fn(),
+    info: vi.fn(),
+    dismiss: vi.fn(),
+  }),
+}));
+// The user's own models are saved on the device. The app window lists them
+// without a key and a run names one by reference.
+vi.mock('@/lib/modelConfigurationStore', async (importOriginal) => {
+  const { localModelList } = await import('../helpers/localModels');
+  return {
+    ...(await importOriginal<typeof import('@/lib/modelConfigurationStore')>()),
+    listLocalModelConfigurations: async () => {
+      if (mocks.savedModels.error) throw mocks.savedModels.error;
+      return localModelList(mocks.savedModels.rows());
+    },
+  };
+});
 vi.mock('@/api/http', () => ({
   fetchGet: (url: string, ...args: unknown[]) => {
     if (url === '/executions/capabilities')
@@ -65,6 +95,14 @@ vi.mock('@/store/spaceStore', () => ({
       getSpaceById: (id: string) =>
         id === 'space-1' ? { id, userId: 'account-a', kind: 'cloud' } : null,
       updateProjectMeta: vi.fn(),
+      spaces: mocks.spaces,
+      updateSpace: (id: string, updates: any) => {
+        mocks.spaces[id] = {
+          ...mocks.spaces[id],
+          metadata: { ...mocks.spaces[id]?.metadata, ...updates.metadata },
+        };
+      },
+      updateSpaceOnServer: mocks.updateSpaceOnServer,
     }),
   },
 }));
@@ -104,6 +142,12 @@ const provider = {
   },
 };
 
+/** Calls to the server's model provider routes. A run must make none. */
+const providerRouteCalls = () =>
+  mocks.get.mock.calls
+    .map(([url]) => String(url))
+    .filter((url) => /\/api\/v1\/(model-)?providers?(\/|$)/.test(url));
+
 describe('Space default through the real Chat start path', () => {
   let chat: ReturnType<typeof useChatStore>;
   let project: any;
@@ -111,6 +155,7 @@ describe('Space default through the real Chat start path', () => {
   let providers: any[];
   beforeEach(() => {
     vi.clearAllMocks();
+    for (const id of Object.keys(mocks.spaces)) delete mocks.spaces[id];
     useUsageNoticeStore.setState({ account: 'account-a', incidents: [] });
     mocks.auth = {
       token: 'synthetic-token',
@@ -143,6 +188,8 @@ describe('Space default through the real Chat start path', () => {
       thinking_effort: 'high',
     };
     providers = [provider];
+    mocks.savedModels.rows = () => providers;
+    mocks.savedModels.error = null;
     mocks.projectStore = {
       activeProjectId: 'session-1',
       getProjectById: () => project,
@@ -194,7 +241,6 @@ describe('Space default through the real Chat start path', () => {
           value: 'synthetic-cloud-key',
           api_url: 'https://cloud.example.test',
         };
-      if (url === '/api/v1/providers') return { items: providers, pages: 1 };
       return [];
     });
     mocks.post.mockImplementation(async (url: string) =>
@@ -455,6 +501,16 @@ describe('Space default through the real Chat start path', () => {
     expect(project.metadata.modelSelection.cloud_model_type).toBe('manual');
   });
 
+  it('signals the Session layout when the user starts a task', async () => {
+    usePageTabStore.setState({ sessionTaskStartedProjectIds: {} });
+
+    await start();
+
+    expect(
+      usePageTabStore.getState().sessionTaskStartedProjectIds['session-1']
+    ).toBe(true);
+  });
+
   it('keeps established Session starts outside the fresh quota guard', async () => {
     delete project.metadata.spaceModelDefaultPending;
     useUsageNoticeStore.setState({ incidents: [{ reason: 'credits' }] });
@@ -635,12 +691,6 @@ describe('Space default through the real Chat start path', () => {
           : [{ ...provider, provider_name: platform, prefer: false }];
       if (category !== 'cloud')
         installed.model_ref = `provider://${category}/${platform}/deployment`;
-      const originalGet = mocks.get.getMockImplementation()!;
-      mocks.get.mockImplementation(async (url, params) =>
-        url === '/api/v1/providers' && params?.prefer
-          ? { items: [], pages: 1 }
-          : originalGet(url, params)
-      );
       await start();
       expect(request()).toMatchObject({
         model_type: category === 'cloud' ? 'gpt-6-astra' : 'deployment',
@@ -652,11 +702,7 @@ describe('Space default through the real Chat start path', () => {
         model_ref: installed.model_ref,
       });
       expect(mocks.auth.hasModelConfigured).toBe(false);
-      expect(
-        mocks.get.mock.calls.some(
-          ([url, params]) => url === '/api/v1/providers' && params?.prefer
-        )
-      ).toBe(false);
+      expect(providerRouteCalls()).toEqual([]);
     }
   );
 
@@ -828,7 +874,9 @@ describe('Space default through the real Chat start path', () => {
         expect(body).toMatchObject({
           model_type: category === 'local' ? 'org/model:8b' : 'deployment',
           model_platform: category === 'local' ? 'ollama' : 'azure',
-          api_key: category === 'local' ? '' : 'synthetic-custom-key',
+          // The request names the saved model; it carries no key.
+          api_key: '',
+          model_credential: modelCredential(42),
           api_url:
             category === 'local'
               ? 'http://localhost:11434/v1'
@@ -885,30 +933,160 @@ describe('Space default through the real Chat start path', () => {
     await start();
     expect(request()).toMatchObject({
       model_type: 'deployment',
-      api_key: 'synthetic-second-key',
+      api_key: '',
+      model_credential: modelCredential(43),
     });
-    expect(mocks.get).not.toHaveBeenCalledWith('/api/v1/providers', {
-      prefer: true,
-    });
+    expect(JSON.stringify(request())).not.toContain('synthetic-second-key');
+    expect(providerRouteCalls()).toEqual([]);
   });
   it('stops a pinned Session whose saved configuration was removed', async () => {
     pinConfiguration(99);
     await expect(start()).rejects.toThrow('model configuration is unavailable');
-    expect(mocks.get).not.toHaveBeenCalledWith('/api/v1/providers', {
-      prefer: true,
-    });
+    expect(providerRouteCalls()).toEqual([]);
     expect(mocks.sse).not.toHaveBeenCalled();
   });
+  it('stops before the run when the key of the saved model is not on this device', async () => {
+    providers = [{ ...provider, is_valid: 1, key_state: 'needed' }];
+    pinConfiguration(42);
+    await expect(start()).rejects.toThrow(
+      'The key for this model is not saved on this device'
+    );
+    expect(mocks.sse).not.toHaveBeenCalled();
+    expect(providerRouteCalls()).toEqual([]);
+  });
   it('stops a pinned Session when its saved configuration cannot be loaded', async () => {
-    const original = mocks.get.getMockImplementation()!;
-    mocks.get.mockImplementation(async (url, params) => {
-      if (url === '/api/v1/providers') throw new Error('offline');
-      return original(url, params);
-    });
+    mocks.savedModels.error = new Error('unreadable');
     pinConfiguration(42);
     await expect(start()).rejects.toThrow('saved model. Check your connection');
     expect(mocks.sse).not.toHaveBeenCalled();
   });
+  describe("a Space's saved model", () => {
+    const saveSpace = (modelSelection?: Record<string, unknown>) => {
+      mocks.spaces['space-1'] = {
+        id: 'space-1',
+        sourceType: 'blank',
+        metadata: modelSelection ? { modelSelection } : {},
+      };
+    };
+    const savedSpaceModel = () =>
+      mocks.spaces['space-1']?.metadata?.modelSelection;
+
+    it('starts a new Session on the Space model instead of the configured or global default', async () => {
+      saveSpace({ modelType: 'cloud', cloud_model_type: 'manual' });
+      await start();
+      expect(project.metadata.modelSelection).toMatchObject({
+        modelType: 'cloud',
+        cloud_model_type: 'manual',
+      });
+      expect(request().workspace_model_selection).toBeUndefined();
+      expect(
+        mocks.localGet.mock.calls.some(([url]) =>
+          url.includes('/model-selection')
+        )
+      ).toBe(false);
+      expect(mocks.auth.setCloudModelType).not.toHaveBeenCalled();
+      expect(mocks.toastWarning).not.toHaveBeenCalled();
+    });
+
+    it('starts a new Session on a saved BYOK model while the global default is Cloud', async () => {
+      saveSpace({
+        modelType: 'custom',
+        provider_id: 42,
+        model_platform: 'azure',
+        model_type: 'deployment',
+      });
+      await start();
+      expect(request()).toMatchObject({
+        model_type: 'deployment',
+        api_key: '',
+        model_credential: modelCredential(42),
+      });
+      expect(project.metadata.modelSelection).toMatchObject({
+        modelType: 'custom',
+        provider_id: 42,
+      });
+      expect(mocks.get).not.toHaveBeenCalledWith('/api/v1/user/key');
+      expect(mocks.auth.modelType).toBe('cloud');
+    });
+
+    it('keeps the Space model after the global default changes', async () => {
+      saveSpace({ modelType: 'cloud', cloud_model_type: 'global' });
+      mocks.auth.cloud_model_type = 'manual';
+      await start();
+      expect(project.metadata.modelSelection.cloud_model_type).toBe('global');
+    });
+
+    it('starts a new Space on the current global default and saves it as the Space model', async () => {
+      saveSpace();
+      installed = null;
+      mocks.auth.cloud_model_type = 'manual';
+      await start();
+      expect(project.metadata.modelSelection.cloud_model_type).toBe('manual');
+      expect(savedSpaceModel()).toEqual({
+        modelType: 'cloud',
+        cloud_model_type: 'manual',
+      });
+      expect(mocks.updateSpaceOnServer).toHaveBeenCalledWith('space-1', {
+        metadata: {
+          modelSelection: { modelType: 'cloud', cloud_model_type: 'manual' },
+        },
+      });
+    });
+
+    it("does not save a Space configuration's own model as the Space model", async () => {
+      saveSpace();
+      await start();
+      expect(project.metadata.modelSelection.cloud_model_type).toBe(
+        'space-model'
+      );
+      expect(savedSpaceModel()).toBeUndefined();
+    });
+
+    it('falls back to the global default, says so, and saves it when the Space model was removed', async () => {
+      saveSpace({
+        modelType: 'custom',
+        provider_id: 7,
+        model_platform: 'azure',
+        model_type: 'removed',
+      });
+      installed = null;
+      await start();
+      expect(mocks.toastWarning).toHaveBeenCalledWith(
+        "This Space's model is no longer available, so this session uses your default model."
+      );
+      expect(project.metadata.modelSelection).toMatchObject({
+        modelType: 'cloud',
+        cloud_model_type: 'global',
+      });
+      expect(savedSpaceModel()).toEqual({
+        modelType: 'cloud',
+        cloud_model_type: 'global',
+      });
+    });
+
+    it('falls back when a saved Cloud model left the catalog without a replacement', async () => {
+      saveSpace({ modelType: 'cloud', cloud_model_type: 'withdrawn' });
+      installed = null;
+      await start();
+      expect(mocks.toastWarning).toHaveBeenCalledTimes(1);
+      expect(project.metadata.modelSelection.cloud_model_type).toBe('global');
+    });
+
+    it('stops instead of falling back when the saved BYOK models cannot be loaded', async () => {
+      saveSpace({
+        modelType: 'custom',
+        provider_id: 42,
+        model_platform: 'azure',
+        model_type: 'deployment',
+      });
+      mocks.savedModels.error = new Error('unreadable');
+      await expect(start()).rejects.toThrow('unreadable');
+      expect(mocks.toastWarning).not.toHaveBeenCalled();
+      expect(mocks.sse).not.toHaveBeenCalled();
+      expect(project.metadata.spaceModelDefaultPending).toBe(true);
+    });
+  });
+
   it('keeps provider://default on the existing user default path', async () => {
     installed.model_ref = 'provider://default';
     await start();

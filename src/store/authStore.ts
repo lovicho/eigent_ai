@@ -12,7 +12,11 @@
 // limitations under the License.
 // ========= Copyright 2025-2026 @ Eigent.ai All Rights Reserved. =========
 
-import { getAuthEnvironmentKey } from '@/lib/authEnvironment';
+import {
+  changedAuthEnvironmentParts,
+  getAuthEnvironmentKey,
+  warnAuthClearedForEnvironment,
+} from '@/lib/authEnvironment';
 import {
   recordModelConfigured,
   recordModelTypeChanged,
@@ -25,6 +29,7 @@ import {
   getRecommendedContrast,
 } from '@/lib/themeTokens/catalog';
 import type { Mode, ThemeCatalog, ThemeSeed } from '@/lib/themeTokens/types';
+import { withoutToolServerSettings } from '@/lib/toolServerSelection';
 import {
   DEFAULT_WORK_PROFILE,
   normalizeWorkProfile,
@@ -198,8 +203,11 @@ const clearAuthForCurrentEnvironment = (
   });
   useSpaceStore.getState().resetForUser(null);
   if (hadAuth) {
-    console.warn(
-      '[authStore] Cleared persisted auth after API environment changed.'
+    warnAuthClearedForEnvironment(
+      changedAuthEnvironmentParts(
+        state.authEnvironmentKey,
+        currentEnvironmentKey
+      )
     );
   }
   return true;
@@ -436,8 +444,8 @@ const authStore = create<AuthState>()(
     }),
     {
       name: 'auth-storage',
-      // Re-run migration for saved roles from the previous catalogue.
-      version: 12,
+      // Re-run migration so saved workers keep tool server names only.
+      version: 13,
       migrate: (persistedState, _version) => {
         const s = persistedState as
           | {
@@ -455,12 +463,21 @@ const authStore = create<AuthState>()(
               workProfile?: unknown;
               cloud_model_type?: unknown;
               codex_model_type?: unknown;
+              workerListData?: unknown;
             }
           | undefined;
         if (!s) return persistedState as typeof persistedState;
         const currentEnvironmentKey = getAuthEnvironmentKey();
         const environmentMatches =
           s.authEnvironmentKey === currentEnvironmentKey;
+        if (!environmentMatches && (s.token || s.email || s.user_id != null)) {
+          warnAuthClearedForEnvironment(
+            changedAuthEnvironmentParts(
+              s.authEnvironmentKey,
+              currentEnvironmentKey
+            )
+          );
+        }
         const authState = environmentMatches
           ? typeof s.token === 'string' && s.user_id == null
             ? // Existing session persisted without a user id (the local
@@ -527,6 +544,7 @@ const authStore = create<AuthState>()(
             cloud_model_type: sanitizedCloudModelType,
             codex_model_type: sanitizedCodexModelType,
             authEnvironmentKey: currentEnvironmentKey,
+            workerListData: withoutToolServerSettings(s.workerListData),
           };
         }
         return {
@@ -540,6 +558,7 @@ const authStore = create<AuthState>()(
           cloud_model_type: sanitizedCloudModelType,
           codex_model_type: sanitizedCodexModelType,
           authEnvironmentKey: currentEnvironmentKey,
+          workerListData: withoutToolServerSettings(s.workerListData),
         } as typeof persistedState;
       },
       partialize: (state) => ({
@@ -565,7 +584,8 @@ const authStore = create<AuthState>()(
         workProfile: state.workProfile,
         localProxyValue: state.localProxyValue,
         authEnvironmentKey: state.authEnvironmentKey,
-        workerListData: state.workerListData,
+        // The settings of a tool server are never kept in browser storage.
+        workerListData: withoutToolServerSettings(state.workerListData),
       }),
     }
   )
